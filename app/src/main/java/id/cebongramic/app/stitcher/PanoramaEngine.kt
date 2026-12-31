@@ -156,10 +156,12 @@ object PanoramaEngine {
         logger.log("Anchor frame terpilih: Frame[$anchor]")
 
         val pairs = estimateAdjacentTransforms(cylindricalFrames, logger)
+        val frameWidth = cylindricalFrames.maxOfOrNull { it.width } ?: 1
         val poses = Stage2Stabilizer.solveChainPoses(
             frameCount = cylindricalFrames.size,
             pairs = pairs,
-            anchorIndex = anchor
+            anchorIndex = anchor,
+            frameWidth = frameWidth
         )
 
         val compensated = compensateExposureInOverlap(cylindricalFrames, poses, logger)
@@ -266,7 +268,7 @@ object PanoramaEngine {
                 "Match($i->${i - 1}): inliers=${sanitized.inliers}/${sanitized.totalMatches}, " +
                     "dx=${sanitized.dx.roundToInt()}, dy=${sanitized.dy.roundToInt()}, " +
                     "rot=${String.format("%.2f", Stage2Stabilizer.radToDeg(sanitized.rotRad))}°" +
-                    (if (sanitized.isFallbackTranslation) " [rot-fallback fallbackReason=${est.fallbackReason}]" else "")
+                    (if (sanitized.isFallbackTranslation || est.fallbackReason != "NONE") " [fallback=${est.fallbackReason}]" else "")
             )
             results += sanitized
         }
@@ -295,16 +297,18 @@ object PanoramaEngine {
         val maxShiftX = (sampleW * 3) / 4
         val searchRangeY = (-sampleH / 8)..(sampleH / 8)
         val minOverlapCols = max(12, sampleW / 6)
+        val minMeaningfulShift = max(8, sampleW / 12)
 
         val yStart = (sampleH * 0.10).roundToInt()
         val yEnd = (sampleH * Stage2Stabilizer.FOREGROUND_Y_CUTOFF).roundToInt()
 
         var bestAvgSad = Double.MAX_VALUE
-        var bestShiftX = (sampleW * 0.65).roundToInt()
+        var bestShiftX = (sampleW * 0.45).roundToInt()
         var bestShiftY = 0
         var bestCount = 0
 
         for (sx in minShiftX..maxShiftX step 2) {
+            if (abs(sx) < minMeaningfulShift) continue
             val rStart = max(0, -sx)
             val rEnd = min(sampleW, sampleW - sx)
             if (rEnd - rStart < minOverlapCols) continue
@@ -338,9 +342,10 @@ object PanoramaEngine {
 
         val scaleX = ref.width.toDouble() / sampleW.toDouble()
         val scaleY = ref.height.toDouble() / sampleH.toDouble()
-        val fallbackDx = sampleW * 0.65 * scaleX
+        val fallbackDx = sampleW * 0.45 * scaleX
 
-        val matched = bestCount > 0 && bestAvgSad < 72.0
+        val isDegenerateZero = abs(bestShiftX) < minMeaningfulShift
+        val matched = bestCount > 0 && bestAvgSad < 72.0 && !isDegenerateZero
         val dx = if (matched) bestShiftX * scaleX else fallbackDx
         val dy = if (matched) (bestShiftY * scaleY).coerceIn(-ref.height * 0.18, ref.height * 0.18) else 0.0
         val rotDeg = if (matched) {
@@ -351,6 +356,7 @@ object PanoramaEngine {
         val inliers = if (matched) 32 else 12
         val reason = when {
             bestCount == 0 -> "NO_OVERLAP"
+            isDegenerateZero -> "DEGENERATE_ZERO_SHIFT"
             bestAvgSad >= 72.0 -> "SAD_THRESHOLD(${String.format("%.1f", bestAvgSad)})"
             else -> "NONE"
         }
@@ -710,18 +716,21 @@ object Stage2Stabilizer {
         pairs: List<PairTransform>,
         anchorIndex: Int = selectBalancedAnchor(frameCount),
         smoothingIterations: Int = 4,
-        lambdaSmooth: Double = 0.35
+        lambdaSmooth: Double = 0.35,
+        frameWidth: Int = 1200
     ): List<Pose2D> {
         if (frameCount == 0) return emptyList()
         val poses = MutableList(frameCount) { Pose2D(0.0, 0.0, 0.0) }
         val byPair = pairs.associateBy { it.fromIndex to it.toIndex }
+        val minStepX = max(180.0, frameWidth * 0.18)
+        val fallbackStepX = max(320.0, frameWidth * 0.42)
 
-        // Arah kanan->kiri sesuai urutan indeks 1000045792 -> 1000045786
         for (i in (anchorIndex + 1) until frameCount) {
             val edge = byPair[i to (i - 1)]
-            val prev = poses[i - 1]
-            val stepX = edge?.dx ?: 0.0
+            val rawDx = edge?.dx ?: fallbackStepX
+            val stepX = if (abs(rawDx) < minStepX) fallbackStepX else rawDx
             val stepY = edge?.dy ?: 0.0
+            val prev = poses[i - 1]
             poses[i] = Pose2D(
                 x = prev.x - stepX,
                 y = prev.y + stepY,
@@ -730,9 +739,10 @@ object Stage2Stabilizer {
         }
         for (i in (anchorIndex - 1) downTo 0) {
             val edge = byPair[i to (i + 1)]
-            val next = poses[i + 1]
-            val stepX = edge?.dx ?: 0.0
+            val rawDx = edge?.dx ?: fallbackStepX
+            val stepX = if (abs(rawDx) < minStepX) fallbackStepX else rawDx
             val stepY = edge?.dy ?: 0.0
+            val next = poses[i + 1]
             poses[i] = Pose2D(
                 x = next.x + stepX,
                 y = next.y - stepY,
@@ -740,7 +750,6 @@ object Stage2Stabilizer {
             )
         }
 
-        // Smoothing ringan hanya pada rotRad dan dy relatif antar-tetangga (menjaga rentang X)
         repeat(smoothingIterations) {
             val copy = poses.toList()
             for (i in 0 until frameCount) {
@@ -829,7 +838,7 @@ object Stage2Stabilizer {
                                     abs(Color.green(c) - Color.green(pc)) +
                                     abs(Color.blue(c) - Color.blue(pc))
                                 ) / (3.0 * 255.0)
-                            if (diff > 0.28) -0.35 else 0.0
+                            if (diff > 0.40) -0.35 else 0.0
                         } else {
                             0.0
                         }
@@ -853,14 +862,17 @@ object Stage2Stabilizer {
             for (y in 0 until h) {
                 val gy = oy + y
                 if (gy !in 0 until canvasHeight) continue
+                val fy = (min(y, h - 1 - y).toDouble() / max(1.0, h * 0.5)).coerceIn(0.05, 1.0)
                 for (x in 0 until w) {
                     val gx = ox + x
                     if (gx !in 0 until canvasWidth) continue
                     val c = px[y * w + x]
                     if (Color.alpha(c) == 0) continue
 
+                    val fx = (min(x, w - 1 - x).toDouble() / max(1.0, w * 0.5)).coerceIn(0.05, 1.0)
+                    val feather = fx * fy
                     val idx = gy * canvasWidth + gx
-                    val weight = if (winnerIdx[idx] == f) 4.0 else 0.15
+                    val weight = if (winnerIdx[idx] == f) (1.2 + 3.0 * feather) else (0.65 * feather)
                     accumR[idx] += Color.red(c) * weight
                     accumG[idx] += Color.green(c) * weight
                     accumB[idx] += Color.blue(c) * weight
