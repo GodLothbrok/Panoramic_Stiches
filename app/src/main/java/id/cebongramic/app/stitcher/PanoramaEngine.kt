@@ -638,14 +638,27 @@ object PanoramaEngine {
         treeOrder: List<Int>,
         globalH: Array<DoubleArray?>
     ) {
-        val centers = treeOrder.mapNotNull { idx ->
-            val h = globalH[idx] ?: return@mapNotNull null
-            transformPoint(h, frames[idx].bgr.cols() / 2.0, frames[idx].bgr.rows() / 2.0)
+        val centers = ArrayList<Point>(treeOrder.size)
+        for (idx in treeOrder) {
+            val h = globalH[idx] ?: continue
+            centers.add(
+                transformPoint(
+                    h,
+                    frames[idx].bgr.cols() / 2.0,
+                    frames[idx].bgr.rows() / 2.0
+                )
+            )
         }
         if (centers.size < 2) return
 
-        val meanX = centers.map { it.x }.average()
-        val meanY = centers.map { it.y }.average()
+        var sumX = 0.0
+        var sumY = 0.0
+        for (c in centers) {
+            sumX += c.x
+            sumY += c.y
+        }
+        val meanX = sumX / centers.size.toDouble()
+        val meanY = sumY / centers.size.toDouble()
 
         var sXX = 0.0
         var sXY = 0.0
@@ -667,4 +680,19 @@ object PanoramaEngine {
 
         // Terapkan leveling hanya jika bentang horizontal lebih lebar dari vertikal
         if ((maxX - minX) > (maxY - minY) * 1.2 && sXX > 1.0) {
-            val angle = -atan2(sXY, sXX).coerceIn(-0.45,
+            val angle = -atan2(sXY, sXX).coerceIn(-0.45, 0.45)
+            val cosA = cos(angle)
+            val sinA = sin(angle)
+
+            val rotAroundCenter = doubleArrayOf(
+                cosA, -sinA, meanX - cosA * meanX + sinA * meanY,
+                sinA, cosA, meanY - sinA * meanX - cosA * meanY,
+                0.0, 0.0, 1.0
+            )
+
+            for (idx in treeOrder) {
+                val h = globalH[idx] ?: continue
+                globalH[idx] = multiply3x3(rotAroundCenter, h)
+            }
+        }
+    }
