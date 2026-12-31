@@ -294,38 +294,46 @@ object PanoramaEngine {
         val rLuma = toLuma(rBmp)
         val tLuma = toLuma(tBmp)
 
-        val searchMinX = (sampleW * 0.25).roundToInt()
-        val searchMaxX = (sampleW * 0.85).roundToInt()
-        val searchRangeY = (-sampleH / 6)..(sampleH / 6)
+        val minShiftX = -(sampleW * 3) / 4
+        val maxShiftX = (sampleW * 3) / 4
+        val searchRangeY = (-sampleH / 8)..(sampleH / 8)
+        val minOverlapCols = max(12, sampleW / 6)
 
-        var bestSad = Double.MAX_VALUE
-        var bestSx = (sampleW * 0.5).roundToInt()
-        var bestSy = 0
-
-        val stripW = max(16, sampleW / 5)
-        val yStart = (sampleH * 0.12).roundToInt()
+        val yStart = (sampleH * 0.10).roundToInt()
         val yEnd = (sampleH * Stage2Stabilizer.FOREGROUND_Y_CUTOFF).roundToInt()
 
-        for (sx in searchMinX..searchMaxX step 2) {
+        var bestAvgSad = Double.MAX_VALUE
+        var bestShiftX = (sampleW * 0.65).roundToInt()
+        var bestShiftY = 0
+        var bestCount = 0
+
+        for (sx in minShiftX..maxShiftX step 2) {
+            val rStart = max(0, sx)
+            val rEnd = min(sampleW, sampleW + sx)
+            if (rEnd - rStart < minOverlapCols) continue
+
             for (sy in searchRangeY step 2) {
                 var sad = 0.0
                 var count = 0
                 for (y in yStart until yEnd step 2) {
                     val ty = y + sy
                     if (ty !in 0 until sampleH) continue
-                    for (x in 0 until stripW step 2) {
-                        val tx = sx + x
+                    val rRow = y * sampleW
+                    val tRow = ty * sampleW
+                    for (rx in rStart until rEnd step 2) {
+                        val tx = rx - sx
                         if (tx !in 0 until sampleW) continue
-                        sad += abs(rLuma[y * sampleW + x] - tLuma[ty * sampleW + tx])
+                        sad += abs(rLuma[rRow + rx] - tLuma[tRow + tx])
                         count++
                     }
                 }
-                if (count > 200) {
-                    val avg = sad / count
-                    if (avg < bestSad) {
-                        bestSad = avg
-                        bestSx = sx
-                        bestSy = sy
+                if (count >= 120) {
+                    val avgSad = sad / count
+                    if (avgSad < bestAvgSad) {
+                        bestAvgSad = avgSad
+                        bestShiftX = sx
+                        bestShiftY = sy
+                        bestCount = count
                     }
                 }
             }
@@ -333,10 +341,17 @@ object PanoramaEngine {
 
         val scaleX = ref.width.toDouble() / sampleW.toDouble()
         val scaleY = ref.height.toDouble() / sampleH.toDouble()
-        val dx = -(bestSx * scaleX)
-        val dy = -(bestSy * scaleY)
-        val rotDeg = (bestSy.toDouble() / max(1.0, bestSx.toDouble())) * 12.0
-        val inliers = if (bestSad < 38.0) 32 else 18
+        val fallbackDx = sampleW * 0.65 * scaleX
+
+        val matched = bestCount > 0 && bestAvgSad < 45.0
+        val dx = if (matched) bestShiftX * scaleX else fallbackDx
+        val dy = if (matched) (bestShiftY * scaleY).coerceIn(-ref.height * 0.18, ref.height * 0.18) else 0.0
+        val rotDeg = if (matched) {
+            (bestShiftY.toDouble() / max(1.0, abs(bestShiftX).toDouble())) * 12.0
+        } else {
+            0.0
+        }
+        val inliers = if (matched) 32 else 12
         return ShiftEstimate(dx, dy, rotDeg, inliers, 80)
     }
 
@@ -408,16 +423,35 @@ object PanoramaEngine {
     )
 
     private fun computeCanvasLayout(frames: List<Bitmap>, poses: List<Pose2D>): CanvasLayout {
+        val maxFrameW = frames.maxOfOrNull { it.width } ?: 1
         val rawOffsets = frames.indices.map { i ->
-            val ox = poses[i].x.roundToInt()
-            val oy = poses[i].y.roundToInt()
-            ox to oy
+            poses[i].x.roundToInt() to poses[i].y.roundToInt()
         }
         val minX = rawOffsets.minOf { it.first }
         val minY = rawOffsets.minOf { it.second }
-        val shifted = rawOffsets.map { (x, y) -> (x - minX) to (y - minY) }
-        val maxRight = frames.indices.maxOf { i -> shifted[i].first + frames[i].width }
-        val maxBottom = frames.indices.maxOf { i -> shifted[i].second + frames[i].height }
+        val shifted = rawOffsets.map { (x, y) -> (x - minX) to (y - minY) }.toMutableList()
+
+        var maxRight = frames.indices.maxOf { i -> shifted[i].first + frames[i].width }
+        var maxBottom = frames.indices.maxOf { i -> shifted[i].second + frames[i].height }
+
+        // Guard anti-tumpuk: jika rentang X terlalu sempit untuk multi-frame panorama,
+        // sebarkan offset horizontal secara bertahap dari anchor tengah.
+        if (frames.size >= 2 && maxRight <= (maxFrameW * 1.15).roundToInt()) {
+            val anchor = Stage2Stabilizer.selectBalancedAnchor(frames.size)
+            val stepX = (maxFrameW * 0.62).roundToInt().coerceAtLeast(1)
+            val fallbackOffsets = frames.indices.map { i ->
+                val dx = (i - anchor) * stepX
+                val dy = poses[i].y.roundToInt().coerceIn(-frames[i].height / 6, frames[i].height / 6)
+                dx to dy
+            }
+            val fbMinX = fallbackOffsets.minOf { it.first }
+            val fbMinY = fallbackOffsets.minOf { it.second }
+            shifted.clear()
+            fallbackOffsets.forEach { (x, y) -> shifted += (x - fbMinX) to (y - fbMinY) }
+            maxRight = frames.indices.maxOf { i -> shifted[i].first + frames[i].width }
+            maxBottom = frames.indices.maxOf { i -> shifted[i].second + frames[i].height }
+        }
+
         return CanvasLayout(
             width = max(1, maxRight),
             height = max(1, maxBottom),
@@ -685,31 +719,27 @@ object Stage2Stabilizer {
         for (i in (anchorIndex + 1) until frameCount) {
             val edge = byPair[i to (i - 1)]
             val prev = poses[i - 1]
-            poses[i] = if (edge != null) {
-                val w = edgeWeight(edge)
-                Pose2D(
-                    x = prev.x - edge.dx * w + edge.dx * (1.0 - w),
-                    y = prev.y - edge.dy * w + edge.dy * (1.0 - w),
-                    rotRad = (prev.rotRad - edge.rotRad).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
-                )
-            } else {
-                prev
-            }
+            val stepX = edge?.dx ?: 0.0
+            val stepY = edge?.dy ?: 0.0
+            poses[i] = Pose2D(
+                x = prev.x + stepX,
+                y = prev.y + stepY,
+                rotRad = (prev.rotRad + (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
+            )
         }
         for (i in (anchorIndex - 1) downTo 0) {
             val edge = byPair[i to (i + 1)]
             val next = poses[i + 1]
-            poses[i] = if (edge != null) {
-                Pose2D(
-                    x = next.x + edge.dx,
-                    y = next.y + edge.dy,
-                    rotRad = (next.rotRad + edge.rotRad).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
-                )
-            } else {
-                next
-            }
+            val stepX = edge?.dx ?: 0.0
+            val stepY = edge?.dy ?: 0.0
+            poses[i] = Pose2D(
+                x = next.x - stepX,
+                y = next.y - stepY,
+                rotRad = (next.rotRad - (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
+            )
         }
 
+        // Smoothing ringan hanya pada rotRad dan dy relatif antar-tetangga (menjaga rentang X)
         repeat(smoothingIterations) {
             val copy = poses.toList()
             for (i in 0 until frameCount) {
@@ -718,11 +748,10 @@ object Stage2Stabilizer {
                 if (i > 0) neighbors += copy[i - 1]
                 if (i < frameCount - 1) neighbors += copy[i + 1]
                 if (neighbors.isEmpty()) continue
-                val avgX = neighbors.map { it.x }.average()
                 val avgY = neighbors.map { it.y }.average()
                 val avgRot = neighbors.map { it.rotRad }.average()
                 poses[i] = Pose2D(
-                    x = copy[i].x * (1.0 - lambdaSmooth) + avgX * lambdaSmooth,
+                    x = copy[i].x,
                     y = copy[i].y * (1.0 - lambdaSmooth) + avgY * lambdaSmooth,
                     rotRad = (copy[i].rotRad * (1.0 - lambdaSmooth) + avgRot * lambdaSmooth)
                         .coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
@@ -738,17 +767,6 @@ object Stage2Stabilizer {
                 rotRad = it.rotRad - anchorPose.rotRad
             )
         }
-    }
-
-    private fun edgeWeight(edge: PairTransform): Double {
-        val ratio = if (edge.totalMatches > 0) {
-            edge.inliers.toDouble() / edge.totalMatches.toDouble()
-        } else {
-            0.0
-        }
-        val base = (edge.inliers / 45.0).coerceIn(0.25, 1.0)
-        val ratioFactor = (ratio / 0.45).coerceIn(0.4, 1.0)
-        return (base * ratioFactor).coerceIn(0.25, 1.0)
     }
 
     fun blendAntiGhosting(
