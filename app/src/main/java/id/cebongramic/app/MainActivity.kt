@@ -76,6 +76,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import id.cebongramic.app.stitcher.ExportFormat
 import id.cebongramic.app.stitcher.PanoramaEngine
 import id.cebongramic.app.stitcher.ResolutionTier
 import id.cebongramic.app.stitcher.StitchConfig
@@ -187,11 +188,13 @@ fun CebongRamicScreen(openCvReady: Boolean) {
     var resolutionTier by remember { mutableStateOf(ResolutionTier.BALANCED) }
     var waveCorrection by remember { mutableStateOf(true) }
     var autoCrop by remember { mutableStateOf(true) }
+    var exportFormat by remember { mutableStateOf(ExportFormat.HEIC) }
 
     var isProcessing by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("") }
     var outcome by remember { mutableStateOf<StitchOutcome?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+    var lastSavedInfo by remember { mutableStateOf<String?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
@@ -201,6 +204,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
             if (remainingSlots > 0) {
                 selectedUris.addAll(uris.take(remainingSlots))
                 outcome = null
+                lastSavedInfo = null
             } else {
                 Toast.makeText(context, "Maksimal 10 foto sudah tercapai.", Toast.LENGTH_SHORT).show()
             }
@@ -236,7 +240,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = if (openCvReady) "OpenCV 4.10.0 Native • Maks. 10 Foto"
+                            text = if (openCvReady) "OpenCV 4.10.0 • HEIC & JPEG • Maks. 10 Foto"
                             else "OpenCV Native Gagal Dimuat",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (openCvReady) MaterialTheme.colorScheme.secondary else Color(0xFFF87171)
@@ -278,7 +282,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "1. Antrean Foto (Overlap 25–35%)",
+                            text = "1. Antrean Foto HEIC / JPEG (Overlap 25–35%)",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -287,6 +291,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                                 onClick = {
                                     selectedUris.clear()
                                     outcome = null
+                                    lastSavedInfo = null
                                 },
                                 enabled = !isProcessing,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -313,7 +318,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                         Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (selectedUris.isEmpty()) "Pilih 2–10 Foto dari Galeri"
+                            text = if (selectedUris.isEmpty()) "Pilih 2–10 Foto (HEIC / JPG) dari Galeri"
                             else "Tambah Foto (${10 - selectedUris.size} slot tersisa)"
                         )
                     }
@@ -329,6 +334,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                                     onRemove = {
                                         selectedUris.removeAt(idx)
                                         outcome = null
+                                        lastSavedInfo = null
                                     }
                                 )
                             }
@@ -423,6 +429,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                 onClick = {
                     isProcessing = true
                     outcome = null
+                    lastSavedInfo = null
                     progressText = "Menyiapkan mesin CebongRamic..."
                     scope.launch {
                         val res = PanoramaEngine.stitchUris(
@@ -478,7 +485,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                 )
             }
 
-            // 4. Kartu Hasil & Pratinjau Panorama
+            // 4. Kartu Hasil, Pilihan Format Export (HEIC / JPEG) & Pratinjau Panorama
             outcome?.let { result ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -525,16 +532,39 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                                 color = Color(0xFF94A3B8)
                             )
 
+                            Text(
+                                text = "Format Export:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF94A3B8)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ExportFormat.entries.forEach { fmt ->
+                                    FilterChip(
+                                        selected = exportFormat == fmt,
+                                        onClick = { exportFormat = fmt },
+                                        enabled = !isSaving,
+                                        label = { Text(fmt.label, style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                }
+                            }
+
                             Button(
                                 onClick = {
                                     isSaving = true
                                     scope.launch {
-                                        val saveRes = PanoramaEngine.savePanoramaToGallery(context, panoBmp)
+                                        val saveRes = PanoramaEngine.savePanoramaToGallery(
+                                            context = context,
+                                            bitmap = panoBmp,
+                                            format = exportFormat
+                                        )
                                         isSaving = false
-                                        saveRes.onSuccess { path ->
+                                        saveRes.onSuccess { info ->
+                                            val note = info.fallbackNote?.let { "\n($it)" } ?: ""
+                                            val summary = "Tersimpan [${info.actualFormat.shortLabel}]: ${info.savedPath}$note"
+                                            lastSavedInfo = summary
                                             Toast.makeText(
                                                 context,
-                                                "Tersimpan ke Galeri: $path",
+                                                summary,
                                                 Toast.LENGTH_LONG
                                             ).show()
                                         }.onFailure { err ->
@@ -552,7 +582,18 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                             ) {
                                 Icon(Icons.Rounded.SaveAlt, contentDescription = null)
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(if (isSaving) "Menyimpan..." else "Simpan ke Galeri (JPEG 96%)")
+                                Text(
+                                    if (isSaving) "Menyimpan ${exportFormat.shortLabel}..."
+                                    else "Simpan ke Galeri (${exportFormat.shortLabel})"
+                                )
+                            }
+
+                            lastSavedInfo?.let { savedText ->
+                                Text(
+                                    text = savedText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
                             }
                         }
                     }
