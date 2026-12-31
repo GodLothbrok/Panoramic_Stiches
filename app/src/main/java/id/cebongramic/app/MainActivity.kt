@@ -213,7 +213,7 @@ private fun CebongRamicScreen() {
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "v2.1.0-HybridLog | ${currentConfig.resolutionTier.label} \vert{}${currentConfig.exportFormat.label}",
+                    text = "v2.1.0-HybridLog | ${currentConfig.resolutionTier.label} | ${currentConfig.exportFormat.label}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -449,7 +449,7 @@ private fun CebongChainEmblem(modifier: Modifier = Modifier) {
         val h = size.height
         val path = Path().apply {
             moveTo(w * 0.15f, h * 0.72f)
-            quadraticTo(w * 0.5f, h * 0.12f, w * 0.88f, h * 0.65f)
+            quadraticBezierTo(w * 0.5f, h * 0.12f, w * 0.88f, h * 0.65f)
         }
         drawCircle(color = Color(0xFF1D3557), radius = minOf(w, h) * 0.48f)
         drawPath(
@@ -583,3 +583,37 @@ private fun insertMediaBytes(
 
 suspend fun saveDiagnosticLogTxt(context: Context, logText: String): String = withContext(Dispatchers.IO) {
     val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    val fileName = "CebongRamic_Log_$stamp.txt"
+    val bytes = logText.toByteArray(Charsets.UTF_8)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + "/CebongRamic"
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        if (uri != null) {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+            context.contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null
+            )
+            return@withContext "Download/CebongRamic/$fileName"
+        }
+    }
+
+    val dir = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+        "CebongRamic"
+    ).apply { mkdirs() }
+    val outFile = File(dir, fileName)
+    FileOutputStream(outFile).use { it.write(bytes) }
+    outFile.absolutePath
+}
