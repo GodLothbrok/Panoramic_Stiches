@@ -22,7 +22,6 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
-import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Rect
@@ -95,7 +94,7 @@ object PanoramaEngine {
 
     private var isOpenCvReady = false
 
-    // Batas aman tekstur GPU Android (HWUI / Mali-G77 GL_MAX_TEXTURE_SIZE = 8192 px)
+    // Batas aman tekstur GPU Android (Mali-G77 / Adreno GL_MAX_TEXTURE_SIZE = 8192 px)
     private const val SAFE_MAX_TEXTURE_EDGE = 7680
     private const val SAFE_MAX_CANVAS_PIXELS = 24_000_000.0
 
@@ -153,58 +152,68 @@ object PanoramaEngine {
         val frames = ArrayList<FrameData>(limitedUris.size)
 
         try {
-            val orb = ORB.create(3200)
+            val orb = ORB.create(4500)
+            val erodeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(15.0, 15.0))
 
-            limitedUris.forEachIndexed { index, uri ->
-                onProgress("Memuat, proyeksi anti-distorsi & ekstraksi fitur foto ${index + 1}/${limitedUris.size}...")
-                val bmp = decodeOrientedBitmap(
-                    context = context,
-                    uri = uri,
-                    maxLongEdge = config.resolutionTier.maxLongEdgePx
-                ) ?: return@withContext StitchOutcome(
-                    success = false,
-                    message = "Gagal membaca berkas gambar ke-${index + 1}."
-                )
-
-                val rgbaMat = Mat()
-                val rawBgr = Mat()
-                Utils.bitmapToMat(bmp, rgbaMat)
-                bmp.recycle()
-
-                Imgproc.cvtColor(rgbaMat, rawBgr, Imgproc.COLOR_RGBA2BGR)
-                rgbaMat.release()
-
-                val (warpedBgr, validMask) = if (config.mode == StitchMode.PANORAMA) {
-                    val projected = cylindricalProject(rawBgr)
-                    rawBgr.release()
-                    projected
-                } else {
-                    val fullMask = Mat(rawBgr.rows(), rawBgr.cols(), CvType.CV_8UC1, Scalar(255.0))
-                    Pair(rawBgr, fullMask)
-                }
-
-                val gray = Mat()
-                val eqGray = Mat()
-                Imgproc.cvtColor(warpedBgr, gray, Imgproc.COLOR_BGR2GRAY)
-                Imgproc.equalizeHist(gray, eqGray)
-                gray.release()
-
-                val keypoints = MatOfKeyPoint()
-                val descriptors = Mat()
-                orb.detectAndCompute(eqGray, validMask, keypoints, descriptors)
-                eqGray.release()
-
-                frames.add(
-                    FrameData(
-                        bgr = warpedBgr,
-                        validMask = validMask,
-                        keypoints = keypoints,
-                        descriptors = descriptors
+            try {
+                limitedUris.forEachIndexed { index, uri ->
+                    onProgress("Memuat, proyeksi anti-distorsi & ekstraksi fitur foto ${index + 1}/${limitedUris.size}...")
+                    val bmp = decodeOrientedBitmap(
+                        context = context,
+                        uri = uri,
+                        maxLongEdge = config.resolutionTier.maxLongEdgePx
+                    ) ?: return@withContext StitchOutcome(
+                        success = false,
+                        message = "Gagal membaca berkas gambar ke-${index + 1}."
                     )
-                )
+
+                    val rgbaMat = Mat()
+                    val rawBgr = Mat()
+                    Utils.bitmapToMat(bmp, rgbaMat)
+                    bmp.recycle()
+
+                    Imgproc.cvtColor(rgbaMat, rawBgr, Imgproc.COLOR_RGBA2BGR)
+                    rgbaMat.release()
+
+                    val (warpedBgr, validMask) = if (config.mode == StitchMode.PANORAMA) {
+                        val projected = cylindricalProject(rawBgr)
+                        rawBgr.release()
+                        projected
+                    } else {
+                        val fullMask = Mat(rawBgr.rows(), rawBgr.cols(), CvType.CV_8UC1, Scalar(255.0))
+                        Pair(rawBgr, fullMask)
+                    }
+
+                    // Kikis tepi mask 15 px sebelum deteksi ORB agar lengkungan batas silinder tidak dianggap fitur
+                    val featureMask = Mat()
+                    Imgproc.erode(validMask, featureMask, erodeKernel)
+
+                    val gray = Mat()
+                    val eqGray = Mat()
+                    Imgproc.cvtColor(warpedBgr, gray, Imgproc.COLOR_BGR2GRAY)
+                    Imgproc.equalizeHist(gray, eqGray)
+                    gray.release()
+
+                    val keypoints = MatOfKeyPoint()
+                    val descriptors = Mat()
+                    orb.detectAndCompute(eqGray, featureMask, keypoints, descriptors)
+                    eqGray.release()
+                    featureMask.release()
+
+                    frames.add(
+                        FrameData(
+                            bgr = warpedBgr,
+                            validMask = validMask,
+                            keypoints = keypoints,
+                            descriptors = descriptors
+                        )
+                    )
+                }
+            } finally {
+                erodeKernel.release()
             }
 
-            onProgress("Mencocokkan area overlap antar foto dengan RANSAC Homography...")
+            onProgress("Mencocokkan area overlap antar foto dengan RANSAC...")
             val n = frames.size
             val adjacency = Array(n) { ArrayList<PairEdge>() }
             val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
@@ -225,7 +234,7 @@ object PanoramaEngine {
 
                     for (matMatch in knnMatches) {
                         val arr = matMatch.toArray()
-                        if (arr.size >= 2 && arr[0].distance < 0.75f * arr[1].distance) {
+                        if (arr.size >= 2 && arr[0].distance < 0.72f * arr[1].distance) {
                             ptsSrcList.add(kpJ[arr[0].queryIdx].pt)
                             ptsDstList.add(kpI[arr[0].trainIdx].pt)
                         }
@@ -238,52 +247,94 @@ object PanoramaEngine {
                     val dstMat = MatOfPoint2f(*ptsDstList.toTypedArray())
                     val inlierMask = Mat()
 
-                    val hMat = Calib3d.findHomography(
-                        srcMat,
-                        dstMat,
-                        Calib3d.RANSAC,
-                        4.0,
-                        inlierMask
-                    )
-                    srcMat.release()
-                    dstMat.release()
+                    try {
+                        if (config.mode == StitchMode.PANORAMA) {
+                            // Model Similarity 4-DOF (Translasi + Rotasi + Skala Seragam) untuk proyeksi silindris:
+                            // Mencegah distorsi dasi kupu-kupu (bowtie) dan pembalikan perspektif
+                            val affMat = Calib3d.estimateAffinePartial2D(
+                                srcMat,
+                                dstMat,
+                                inlierMask,
+                                Calib3d.RANSAC,
+                                4.5
+                            )
 
-                    if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
-                        val hArr = DoubleArray(9)
-                        hMat.get(0, 0, hArr)
+                            if (!affMat.empty() && affMat.rows() == 2 && affMat.cols() == 3) {
+                                val aArr = DoubleArray(6)
+                                affMat.get(0, 0, aArr)
 
-                        var inlierCount = 0
-                        val maskBytes = ByteArray(inlierMask.rows())
-                        if (maskBytes.isNotEmpty()) {
-                            inlierMask.get(0, 0, maskBytes)
-                            for (b in maskBytes) {
-                                if (b.toInt() != 0) inlierCount++
+                                val inlierCount = countInliers(inlierMask)
+                                val inlierRatio = inlierCount.toDouble() / ptsSrcList.size.toDouble()
+                                val scale = sqrt(aArr[0] * aArr[0] + aArr[3] * aArr[3])
+                                val rotAngle = abs(atan2(aArr[3], aArr[0]))
+
+                                val isValidSimilarity =
+                                    inlierCount >= 12 &&
+                                        inlierRatio >= 0.16 &&
+                                        scale in 0.85..1.18 &&
+                                        rotAngle < 0.45
+
+                                if (isValidSimilarity) {
+                                    val hArr = doubleArrayOf(
+                                        aArr[0], aArr[1], aArr[2],
+                                        aArr[3], aArr[4], aArr[5],
+                                        0.0, 0.0, 1.0
+                                    )
+                                    val invH = invert3x3(hArr)
+                                    if (invH != null) {
+                                        adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
+                                        adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
+                                    }
+                                }
                             }
-                        }
+                            affMat.release()
+                        } else {
+                            // Mode Scan Datar: Homografi Planar terbatasi agar tidak terjadi projective wrap-around
+                            val hMat = Calib3d.findHomography(
+                                srcMat,
+                                dstMat,
+                                Calib3d.RANSAC,
+                                4.0,
+                                inlierMask
+                            )
 
-                        val inlierRatio = inlierCount.toDouble() / ptsSrcList.size.toDouble()
-                        val det2x2 = hArr[0] * hArr[4] - hArr[1] * hArr[3]
-                        val isWellConditioned =
-                            inlierCount >= 14 &&
-                                inlierRatio >= 0.20 &&
-                                det2x2 in 0.20..5.0 &&
-                                abs(hArr[6]) < 0.0025 &&
-                                abs(hArr[7]) < 0.0025
+                            if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
+                                val hArr = DoubleArray(9)
+                                hMat.get(0, 0, hArr)
 
-                        if (isWellConditioned) {
-                            val invH = invert3x3(hArr)
-                            if (invH != null) {
-                                adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
-                                adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
+                                val inlierCount = countInliers(inlierMask)
+                                val inlierRatio = inlierCount.toDouble() / ptsSrcList.size.toDouble()
+                                val det2x2 = hArr[0] * hArr[4] - hArr[1] * hArr[3]
+                                val fw = frames[j].bgr.cols().toDouble()
+                                val fh = frames[j].bgr.rows().toDouble()
+
+                                val isValidPlanar =
+                                    inlierCount >= 14 &&
+                                        inlierRatio >= 0.20 &&
+                                        det2x2 in 0.45..2.2 &&
+                                        abs(hArr[6]) < 0.0008 &&
+                                        abs(hArr[7]) < 0.0008 &&
+                                        areAllCornersPositiveW(hArr, fw, fh)
+
+                                if (isValidPlanar) {
+                                    val invH = invert3x3(hArr)
+                                    if (invH != null) {
+                                        adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
+                                        adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
+                                    }
+                                }
                             }
+                            hMat.release()
                         }
+                    } finally {
+                        srcMat.release()
+                        dstMat.release()
+                        inlierMask.release()
                     }
-
-                    hMat.release()
-                    inlierMask.release()
                 }
             }
 
+            // Temukan komponen graf terbesar yang saling terhubung
             val visitedComp = BooleanArray(n)
             var bestComponent = emptyList<Int>()
             for (start in 0 until n) {
@@ -311,10 +362,11 @@ object PanoramaEngine {
                 return@withContext StitchOutcome(
                     success = false,
                     elapsedMs = System.currentTimeMillis() - startTime,
-                    message = "Area overlap antar foto tidak cukup terdeteksi. Pastikan setiap foto bertumpuk minimal 25–35% dengan tekstur objek yang jelas."
+                    message = "Area overlap antar foto tidak cukup terdeteksi. Pastikan setiap foto bertumpuk minimal 25–35% dengan arah orientasi yang sama."
                 )
             }
 
+            // Pilih foto tengah sebagai Anchor agar akumulasi kesalahan minimal
             val anchorIdx = selectCentralAnchor(bestComponent, adjacency)
             val globalH = arrayOfNulls<DoubleArray>(n)
             val treeOrder = ArrayList<Int>(bestComponent.size)
@@ -461,13 +513,17 @@ object PanoramaEngine {
                     weightedFrame.release()
                 }
 
-                // Bebaskan seluruh frame sumber sebelum alokasi render akhir agar RAM native lega
+                // Bebaskan seluruh frame sumber sebelum render akhir
                 frames.forEach { it.release() }
                 frames.clear()
 
                 onProgress("Merender hasil akhir resolusi penuh...")
 
-                // Normalisasi in-place per kanal agar hemat ~1,2 GB memori native
+                // Simpan mask area valid untuk auto-crop persegi panjang terdalam
+                val validRegionMask = Mat()
+                Core.compare(accumWeight, Scalar(0.01), validRegionMask, Core.CMP_GT)
+
+                // Normalisasi per-kanal in-place agar hemat RAM native
                 Core.max(accumWeight, Scalar(1e-5), accumWeight)
                 val floatChannels = ArrayList<Mat>(3)
                 Core.split(accumBgr, floatChannels)
@@ -490,14 +546,14 @@ object PanoramaEngine {
                 byteChannels.forEach { it.release() }
 
                 val croppedBgr = if (config.autoCropBorders) {
-                    val cropped = cropBlackBorders(blendedBgr)
+                    val cropped = cropLargestInscribedRect(blendedBgr, validRegionMask)
                     blendedBgr.release()
                     cropped
                 } else {
                     blendedBgr
                 }
+                validRegionMask.release()
 
-                // Pastikan dimensi akhir tidak melebihi batas tekstur GPU Android (8192 px)
                 val finalW = croppedBgr.cols()
                 val finalH = croppedBgr.rows()
                 val maxDim = max(finalW, finalH)
@@ -569,12 +625,39 @@ object PanoramaEngine {
         }
     }
 
+    private fun countInliers(inlierMask: Mat): Int {
+        var count = 0
+        val rows = inlierMask.rows()
+        if (rows > 0) {
+            val maskBytes = ByteArray(rows)
+            inlierMask.get(0, 0, maskBytes)
+            for (b in maskBytes) {
+                if (b.toInt() != 0) count++
+            }
+        }
+        return count
+    }
+
+    private fun areAllCornersPositiveW(h: DoubleArray, w: Double, fh: Double): Boolean {
+        val corners = arrayOf(
+            doubleArrayOf(0.0, 0.0),
+            doubleArrayOf(w, 0.0),
+            doubleArrayOf(w, fh),
+            doubleArrayOf(0.0, fh)
+        )
+        for (c in corners) {
+            val depth = h[6] * c[0] + h[7] * c[1] + h[8]
+            if (depth <= 0.35) return false
+        }
+        return true
+    }
+
     private fun cylindricalProject(srcBgr: Mat): Pair<Mat, Mat> {
         val w = srcBgr.cols()
         val h = srcBgr.rows()
         val cx = w / 2.0
         val cy = h / 2.0
-        val focal = 0.85 * max(w, h).toDouble()
+        val focal = 0.82 * max(w, h).toDouble()
 
         val mapXArr = FloatArray(w * h)
         val mapYArr = FloatArray(w * h)
@@ -713,7 +796,7 @@ object PanoramaEngine {
             maxY = max(maxY, c.y)
         }
 
-        if ((maxX - minX) > (maxY - minY) * 1.2 && sXX > 1.0) {
+        if ((maxX - minX) > (maxY - minY) * 1.15 && sXX > 1.0) {
             val angle = -atan2(sXY, sXX).coerceIn(-0.45, 0.45)
             val cosA = cos(angle)
             val sinA = sin(angle)
@@ -763,9 +846,9 @@ object PanoramaEngine {
         currentBgr.release()
         overlapMask.release()
 
-        val gainB = (meanExisting.`val`[0] / max(1.0, meanIncoming.`val`[0])).coerceIn(0.80, 1.25)
-        val gainG = (meanExisting.`val`[1] / max(1.0, meanIncoming.`val`[1])).coerceIn(0.80, 1.25)
-        val gainR = (meanExisting.`val`[2] / max(1.0, meanIncoming.`val`[2])).coerceIn(0.80, 1.25)
+        val gainB = (meanExisting.`val`[0] / max(1.0, meanIncoming.`val`[0])).coerceIn(0.82, 1.22)
+        val gainG = (meanExisting.`val`[1] / max(1.0, meanIncoming.`val`[1])).coerceIn(0.82, 1.22)
+        val gainR = (meanExisting.`val`[2] / max(1.0, meanIncoming.`val`[2])).coerceIn(0.82, 1.22)
 
         Core.multiply(frameFloat, Scalar(gainB, gainG, gainR), frameFloat)
     }
@@ -926,55 +1009,87 @@ object PanoramaEngine {
         return transformed
     }
 
-    private fun cropBlackBorders(srcBgr: Mat): Mat {
-        val bordered = Mat()
-        Core.copyMakeBorder(
-            srcBgr, bordered, 10, 10, 10, 10,
-            Core.BORDER_CONSTANT, Scalar(0.0, 0.0, 0.0)
+    /**
+     * Memangkas tepi hitam lengkung (scalloped borders) menggunakan algoritma
+     * Largest Inscribed Axis-Aligned Rectangle pada mask piksel valid.
+     */
+    private fun cropLargestInscribedRect(srcBgr: Mat, validMask: Mat): Mat {
+        val fullW = srcBgr.cols()
+        val fullH = srcBgr.rows()
+        if (fullW < 32 || fullH < 32) return srcBgr.clone()
+
+        val targetMax = 480.0
+        val scale = min(1.0, targetMax / max(fullW, fullH).toDouble())
+        val smallW = max(1, (fullW * scale).roundToInt())
+        val smallH = max(1, (fullH * scale).roundToInt())
+
+        val smallMask = Mat()
+        Imgproc.resize(
+            validMask,
+            smallMask,
+            Size(smallW.toDouble(), smallH.toDouble()),
+            0.0,
+            0.0,
+            Imgproc.INTER_NEAREST
         )
 
-        val gray = Mat()
-        val thresh = Mat()
-        Imgproc.cvtColor(bordered, gray, Imgproc.COLOR_BGR2GRAY)
-        Imgproc.threshold(gray, thresh, 1.0, 255.0, Imgproc.THRESH_BINARY)
+        val maskBytes = ByteArray(smallW * smallH)
+        smallMask.get(0, 0, maskBytes)
+        smallMask.release()
 
-        val contours = ArrayList<MatOfPoint>()
-        val hierarchy = Mat()
-        Imgproc.findContours(
-            thresh, contours, hierarchy,
-            Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE
-        )
+        val heights = IntArray(smallW)
+        val stack = IntArray(smallW + 1)
 
-        if (contours.isEmpty()) {
-            bordered.release()
-            gray.release()
-            thresh.release()
-            hierarchy.release()
+        var bestArea = 0
+        var bestLeft = 0
+        var bestTop = 0
+        var bestRight = smallW - 1
+        var bestBottom = smallH - 1
+
+        for (y in 0 until smallH) {
+            val rowOffset = y * smallW
+            for (x in 0 until smallW) {
+                heights[x] = if (maskBytes[rowOffset + x].toInt() != 0) heights[x] + 1 else 0
+            }
+
+            var topPtr = 0
+            for (x in 0..smallW) {
+                val curH = if (x == smallW) 0 else heights[x]
+                while (topPtr > 0 && curH < heights[stack[topPtr - 1]]) {
+                    val hVal = heights[stack[--topPtr]]
+                    val leftIdx = if (topPtr == 0) 0 else stack[topPtr - 1] + 1
+                    val widthVal = x - leftIdx
+                    val area = hVal * widthVal
+                    if (area > bestArea) {
+                        bestArea = area
+                        bestLeft = leftIdx
+                        bestRight = x - 1
+                        bestBottom = y
+                        bestTop = y - hVal + 1
+                    }
+                }
+                stack[topPtr++] = x
+            }
+        }
+
+        if (bestArea <= 0) {
             return srcBgr.clone()
         }
 
-        val largestContour = contours.maxByOrNull { Imgproc.contourArea(it) }!!
-        val rect: Rect = Imgproc.boundingRect(largestContour)
+        val inset = 3
+        val cropX = ((bestLeft / scale).roundToInt() + inset).coerceIn(0, fullW - 1)
+        val cropY = ((bestTop / scale).roundToInt() + inset).coerceIn(0, fullH - 1)
+        val cropRight = (((bestRight + 1) / scale).roundToInt() - inset).coerceIn(cropX + 1, fullW)
+        val cropBottom = (((bestBottom + 1) / scale).roundToInt() - inset).coerceIn(cropY + 1, fullH)
 
-        val inset = 2
-        val safeX = (rect.x + inset).coerceIn(0, bordered.cols() - 1)
-        val safeY = (rect.y + inset).coerceIn(0, bordered.rows() - 1)
-        val safeW = (rect.width - inset * 2).coerceIn(1, bordered.cols() - safeX)
-        val safeH = (rect.height - inset * 2).coerceIn(1, bordered.rows() - safeY)
+        val cropW = cropRight - cropX
+        val cropH = cropBottom - cropY
 
-        val result = if (safeW < 16 || safeH < 16) {
+        return if (cropW < 32 || cropH < 32) {
             srcBgr.clone()
         } else {
-            Mat(bordered, Rect(safeX, safeY, safeW, safeH)).clone()
+            Mat(srcBgr, Rect(cropX, cropY, cropW, cropH)).clone()
         }
-
-        contours.forEach { it.release() }
-        hierarchy.release()
-        thresh.release()
-        gray.release()
-        bordered.release()
-
-        return result
     }
 
     suspend fun savePanoramaToGallery(
