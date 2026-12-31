@@ -95,6 +95,10 @@ object PanoramaEngine {
 
     private var isOpenCvReady = false
 
+    // Batas aman tekstur GPU Android (HWUI / Mali-G77 GL_MAX_TEXTURE_SIZE = 8192 px)
+    private const val SAFE_MAX_TEXTURE_EDGE = 7680
+    private const val SAFE_MAX_CANVAS_PIXELS = 24_000_000.0
+
     private data class FrameData(
         val bgr: Mat,
         val validMask: Mat,
@@ -371,8 +375,8 @@ object PanoramaEngine {
             val rawCanvasW = ceil(maxX - minX).toInt().coerceAtLeast(1)
             val rawCanvasH = ceil(maxY - minY).toInt().coerceAtLeast(1)
 
-            val maxEdgeLimit = 12000.0
-            val maxAreaLimit = 50_000_000.0
+            val maxEdgeLimit = SAFE_MAX_TEXTURE_EDGE.toDouble()
+            val maxAreaLimit = SAFE_MAX_CANVAS_PIXELS
             var canvasScale = 1.0
             if (max(rawCanvasW, rawCanvasH) > maxEdgeLimit) {
                 canvasScale = min(canvasScale, maxEdgeLimit / max(rawCanvasW, rawCanvasH).toDouble())
@@ -396,6 +400,8 @@ object PanoramaEngine {
             val accumBgr = Mat.zeros(canvasH, canvasW, CvType.CV_32FC3)
             val accumWeight = Mat.zeros(canvasH, canvasW, CvType.CV_32FC1)
             val canvasSize = Size(canvasW.toDouble(), canvasH.toDouble())
+            var accumReleased = false
+            var weightReleased = false
 
             try {
                 treeOrder.forEachIndexed { stepIdx, frameIdx ->
@@ -455,29 +461,69 @@ object PanoramaEngine {
                     weightedFrame.release()
                 }
 
-                onProgress("Merender hasil akhir resolusi penuh...")
-                val finalWeight3C = Mat()
-                Imgproc.cvtColor(accumWeight, finalWeight3C, Imgproc.COLOR_GRAY2BGR)
-                Core.max(finalWeight3C, Scalar(1e-5, 1e-5, 1e-5), finalWeight3C)
+                // Bebaskan seluruh frame sumber sebelum alokasi render akhir agar RAM native lega
+                frames.forEach { it.release() }
+                frames.clear()
 
-                val blendedFloat = Mat()
-                Core.divide(accumBgr, finalWeight3C, blendedFloat)
-                finalWeight3C.release()
+                onProgress("Merender hasil akhir resolusi penuh...")
+
+                // Normalisasi in-place per kanal agar hemat ~1,2 GB memori native
+                Core.max(accumWeight, Scalar(1e-5), accumWeight)
+                val floatChannels = ArrayList<Mat>(3)
+                Core.split(accumBgr, floatChannels)
+                accumBgr.release()
+                accumReleased = true
+
+                val byteChannels = ArrayList<Mat>(3)
+                for (ch in floatChannels) {
+                    Core.divide(ch, accumWeight, ch)
+                    val ch8u = Mat()
+                    ch.convertTo(ch8u, CvType.CV_8UC1)
+                    ch.release()
+                    byteChannels.add(ch8u)
+                }
+                accumWeight.release()
+                weightReleased = true
 
                 val blendedBgr = Mat()
-                blendedFloat.convertTo(blendedBgr, CvType.CV_8UC3)
-                blendedFloat.release()
+                Core.merge(byteChannels, blendedBgr)
+                byteChannels.forEach { it.release() }
 
                 val croppedBgr = if (config.autoCropBorders) {
-                    cropBlackBorders(blendedBgr)
+                    val cropped = cropBlackBorders(blendedBgr)
+                    blendedBgr.release()
+                    cropped
                 } else {
-                    blendedBgr.clone()
+                    blendedBgr
                 }
-                blendedBgr.release()
+
+                // Pastikan dimensi akhir tidak melebihi batas tekstur GPU Android (8192 px)
+                val finalW = croppedBgr.cols()
+                val finalH = croppedBgr.rows()
+                val maxDim = max(finalW, finalH)
+                val safeBgr = if (maxDim > SAFE_MAX_TEXTURE_EDGE) {
+                    val scale = SAFE_MAX_TEXTURE_EDGE.toDouble() / maxDim.toDouble()
+                    val resized = Mat()
+                    Imgproc.resize(
+                        croppedBgr,
+                        resized,
+                        Size(
+                            max(1.0, (finalW * scale).roundToInt().toDouble()),
+                            max(1.0, (finalH * scale).roundToInt().toDouble())
+                        ),
+                        0.0,
+                        0.0,
+                        Imgproc.INTER_AREA
+                    )
+                    croppedBgr.release()
+                    resized
+                } else {
+                    croppedBgr
+                }
 
                 val outRgba = Mat()
-                Imgproc.cvtColor(croppedBgr, outRgba, Imgproc.COLOR_BGR2RGBA)
-                croppedBgr.release()
+                Imgproc.cvtColor(safeBgr, outRgba, Imgproc.COLOR_BGR2RGBA)
+                safeBgr.release()
 
                 val resultBitmap = Bitmap.createBitmap(
                     outRgba.cols(),
@@ -503,8 +549,8 @@ object PanoramaEngine {
                     message = "CebongRamic berhasil menggabungkan ${treeOrder.size} foto$skippedNote menjadi ${resultBitmap.width} × ${resultBitmap.height} px dalam ${String.format(Locale.US, "%.2f", elapsed / 1000.0)} dtk."
                 )
             } finally {
-                accumBgr.release()
-                accumWeight.release()
+                if (!accumReleased) accumBgr.release()
+                if (!weightReleased) accumWeight.release()
             }
         } catch (oom: OutOfMemoryError) {
             StitchOutcome(
@@ -916,7 +962,11 @@ object PanoramaEngine {
         val safeW = (rect.width - inset * 2).coerceIn(1, bordered.cols() - safeX)
         val safeH = (rect.height - inset * 2).coerceIn(1, bordered.rows() - safeY)
 
-        val cropped = Mat(bordered, Rect(safeX, safeY, safeW, safeH)).clone()
+        val result = if (safeW < 16 || safeH < 16) {
+            srcBgr.clone()
+        } else {
+            Mat(bordered, Rect(safeX, safeY, safeW, safeH)).clone()
+        }
 
         contours.forEach { it.release() }
         hierarchy.release()
@@ -924,7 +974,7 @@ object PanoramaEngine {
         gray.release()
         bordered.release()
 
-        return cropped
+        return result
     }
 
     suspend fun savePanoramaToGallery(
