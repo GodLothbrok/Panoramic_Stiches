@@ -31,7 +31,6 @@ import org.opencv.core.Size
 import org.opencv.features2d.DescriptorMatcher
 import org.opencv.features2d.ORB
 import org.opencv.imgproc.Imgproc
-import org.opencv.stitching.Stitcher
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -48,7 +47,6 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tan
 
 enum class StitchMode(val label: String) {
     PANORAMA("Panorama (Silindris Anti-Distorsi)"),
@@ -166,7 +164,11 @@ object PanoramaEngine {
         logger.log("=== CEBONGRAMIC DIAGNOSTIC RENDER LOG ===")
         logger.log("Engine: $ENGINE_VERSION | OpenCV:${Core.VERSION}")
         logger.log("Device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK${Build.VERSION.SDK_INT})")
-        logger.log("Config: mode=${config.mode.name}, res=${config.resolutionTier.maxLongEdgePx}px, wave=${config.waveCorrection}, autoCrop=${config.autoCropBorders}, conf=${config.confidenceThreshold}")
+        logger.log(
+            "Config: mode=${config.mode.name}, res=${config.resolutionTier.maxLongEdgePx}px, " +
+                "wave=${config.waveCorrection}, autoCrop=${config.autoCropBorders}, " +
+                "conf=${config.confidenceThreshold}"
+        )
 
         if (!ensureInitialized()) {
             logger.log("FATAL: OpenCVLoader.initLocal() returned false.")
@@ -204,7 +206,8 @@ object PanoramaEngine {
                 }
 
                 val orientLabel = if (bmp.height >= bmp.width) "Portrait" else "Landscape"
-                logger.log("Frame[$index]: decoded=${bmp.width}x${bmp.height} ($orientLabel) | uri=${uri.lastPathSegment ?: "unknown"}")
+                val nameSeg = uri.lastPathSegment ?: "unknown"
+                logger.log("Frame[$index]: decoded=${bmp.width}x${bmp.height} ($orientLabel) | uri=$nameSeg")
 
                 val rgbaMat = Mat()
                 val rawBgr = Mat()
@@ -215,32 +218,16 @@ object PanoramaEngine {
                 decodedBgrList.add(rawBgr)
             }
 
-            // TAHAP 1: OPENCV 4.10.0 NATIVE C++ STITCHER (BUNDLE ADJUSTMENT + SEAM CUT)
-            onProgress("Tahap 1: Menjalankan OpenCV Native Bundle Adjustment & Seam Finder...")
+            // TAHAP 1: OPENCV NATIVE C++ STITCHER VIA REFLECTION (AMAN DARI MISSING AAR CLASS)
+            onProgress("Tahap 1: Memeriksa OpenCV Native Stitcher...")
             val stage1Start = System.currentTimeMillis()
-            var stage1Pano: Mat? = null
+            var stage1Pano: Mat? = tryNativeStitcherViaReflection(
+                images = decodedBgrList,
+                config = config,
+                stage1StartMs = stage1Start,
+                logger = logger
+            )
             var usedStageLabel = "Tahap 1 (OpenCV Native C++ Stitcher)"
-
-            try {
-                val nativeMode = if (config.mode == StitchMode.PANORAMA) Stitcher.PANORAMA else Stitcher.SCANS
-                val stitcher = Stitcher.create(nativeMode)
-                stitcher.setPanoConfidenceThresh(config.confidenceThreshold)
-                stitcher.setWaveCorrection(config.waveCorrection)
-
-                val panoCandidate = Mat()
-                val status = stitcher.stitch(decodedBgrList, panoCandidate)
-                val stage1Ms = System.currentTimeMillis() - stage1Start
-
-                if (status == Stitcher.OK && !panoCandidate.empty()) {
-                    logger.log("Stage 1 SUCCESS in ${stage1Ms}ms -> raw=${panoCandidate.cols()}x${panoCandidate.rows()}")
-                    stage1Pano = panoCandidate
-                } else {
-                    panoCandidate.release()
-                    logger.log("Stage 1 FALLBACK (status=$status, elapsed=${stage1Ms}ms) -> Beralih ke Tahap 2 Silindris ORB...")
-                }
-            } catch (t: Throwable) {
-                logger.log("Stage 1 EXCEPTION (${t.javaClass.simpleName}: ${t.message}) -> Beralih ke Tahap 2 Silindris ORB...")
-            }
 
             // TAHAP 2: CADANGAN OTOMATIS SILINDRIS ORB + FEATHER BLENDING + EXPOSURE COMPENSATION
             var workingMat: Mat? = stage1Pano
@@ -254,7 +241,8 @@ object PanoramaEngine {
                 return@withContext StitchOutcome(
                     success = false,
                     elapsedMs = System.currentTimeMillis() - startTime,
-                    message = "Gagal menyatukan foto. Pastikan area tumpang-tindih (overlap) minimal 25–35% dan tidak terlalu blur.",
+                    message = "Gagal menyatukan foto. Pastikan area tumpang-tindih (overlap) " +
+                        "minimal 25–35% dan tidak terlalu blur.",
                     diagnosticLog = logger.dump()
                 )
             }
@@ -287,12 +275,20 @@ object PanoramaEngine {
 
             val rgbaOut = Mat()
             Imgproc.cvtColor(workingMat, rgbaOut, Imgproc.COLOR_BGR2RGBA)
-            val outBitmap = Bitmap.createBitmap(rgbaOut.cols(), rgbaOut.rows(), Bitmap.Config.ARGB_8888)
+            val outBitmap = Bitmap.createBitmap(
+                rgbaOut.cols(),
+                rgbaOut.rows(),
+                Bitmap.Config.ARGB_8888
+            )
             Utils.matToBitmap(rgbaOut, outBitmap)
             rgbaOut.release()
+            workingMat.release()
 
             val totalMs = System.currentTimeMillis() - startTime
-            logger.log("DONE: final=${outBitmap.width}x${outBitmap.height} | pipeline=$usedStageLabel | total=${totalMs}ms")
+            logger.log(
+                "DONE: final=${outBitmap.width}x${outBitmap.height} | " +
+                    "pipeline=$usedStageLabel | total=${totalMs}ms"
+            )
 
             return@withContext StitchOutcome(
                 success = true,
@@ -321,6 +317,59 @@ object PanoramaEngine {
             )
         } finally {
             decodedBgrList.forEach { it.release() }
+        }
+    }
+
+    private fun tryNativeStitcherViaReflection(
+        images: List<Mat>,
+        config: StitchConfig,
+        stage1StartMs: Long,
+        logger: RenderLogger
+    ): Mat? {
+        return try {
+            val stitcherCls = Class.forName("org.opencv.stitching.Stitcher")
+            val modeVal = if (config.mode == StitchMode.PANORAMA) 0 else 1
+            val createMethod = stitcherCls.getMethod("create", Int::class.javaPrimitiveType)
+            val stitcherObj = createMethod.invoke(null, modeVal) ?: return null
+
+            runCatching {
+                val confMethod = stitcherCls.getMethod(
+                    "setPanoConfidenceThresh",
+                    Double::class.javaPrimitiveType
+                )
+                confMethod.invoke(stitcherObj, config.confidenceThreshold)
+            }
+            runCatching {
+                val waveMethod = stitcherCls.getMethod(
+                    "setWaveCorrection",
+                    Boolean::class.javaPrimitiveType
+                )
+                waveMethod.invoke(stitcherObj, config.waveCorrection)
+            }
+
+            val panoCandidate = Mat()
+            val stitchMethod = stitcherCls.getMethod(
+                "stitch",
+                List::class.java,
+                Mat::class.java
+            )
+            val status = stitchMethod.invoke(stitcherObj, images, panoCandidate) as? Int ?: -1
+            val elapsed = System.currentTimeMillis() - stage1StartMs
+
+            if (status == 0 && !panoCandidate.empty()) {
+                logger.log(
+                    "Stage 1 SUCCESS in ${elapsed}ms -> " +
+                        "raw=${panoCandidate.cols()}x${panoCandidate.rows()}"
+                )
+                panoCandidate
+            } else {
+                panoCandidate.release()
+                logger.log("Stage 1 FALLBACK (status=$status, elapsed=${elapsed}ms) -> Tahap 2...")
+                null
+            }
+        } catch (t: Throwable) {
+            logger.log("Stage 1 SKIP (${t.javaClass.simpleName}) -> Langsung ke Tahap 2 Silindris ORB...")
+            null
         }
     }
 
@@ -354,7 +403,12 @@ object PanoramaEngine {
                         validMask = proj.second
                     } else {
                         projectedBgr = sourceBgrs[i].clone()
-                        validMask = Mat(projectedBgr.rows(), projectedBgr.cols(), CvType.CV_8UC1, Scalar(255.0))
+                        validMask = Mat(
+                            projectedBgr.rows(),
+                            projectedBgr.cols(),
+                            CvType.CV_8UC1,
+                            Scalar(255.0)
+                        )
                     }
 
                     val gray = Mat()
@@ -404,8 +458,13 @@ object PanoramaEngine {
                     val inlierMask = Mat()
 
                     val hMat = if (config.mode == StitchMode.PANORAMA) {
-                        // Model kaku terkendali (rotasi + translasi + skala seragam) anti-bowtie
-                        val aff = Calib3d.estimateAffinePartial2D(matJ, matI, inlierMask, Calib3d.RANSAC, 3.5)
+                        val aff = Calib3d.estimateAffinePartial2D(
+                            matJ,
+                            matI,
+                            inlierMask,
+                            Calib3d.RANSAC,
+                            3.5
+                        )
                         if (aff != null && !aff.empty()) {
                             val h3x3 = Mat.eye(3, 3, CvType.CV_64F)
                             val aData = DoubleArray(6)
@@ -413,7 +472,9 @@ object PanoramaEngine {
                             aff.release()
                             h3x3.put(0, 0, aData[0], aData[1], aData[2], aData[3], aData[4], aData[5])
                             h3x3
-                        } else null
+                        } else {
+                            null
+                        }
                     } else {
                         Calib3d.findHomography(matJ, matI, Calib3d.RANSAC, 3.5, inlierMask)
                     }
@@ -433,9 +494,33 @@ object PanoramaEngine {
                         val clampedH = clampRotationIfNeeded(hArr, config.mode)
 
                         if (inlierCount >= 12) {
-                            logger.log("Match(${pair.idxJ}->${pair.idxI}): inliers=$inlierCount/${pair.ptsJ.size}, dx=${clampedH[2].roundToInt()}, dy=${clampedH[5].roundToInt()}, rot=${String.format(Locale.US, "%.2f", rotDeg)}°")
-                            edges.add(PairEdge(pair.idxJ, pair.idxI, clampedH, inlierCount, clampedH[2], clampedH[5], rotDeg))
-                            edges.add(PairEdge(pair.idxI, pair.idxJ, invert3x3(clampedH), inlierCount, -clampedH[2], -clampedH[5], -rotDeg))
+                            val rotStr = String.format(Locale.US, "%.2f", rotDeg)
+                            logger.log(
+                                "Match(${pair.idxJ}->${pair.idxI}): inliers=$inlierCount/${pair.ptsJ.size}, " +
+                                    "dx=${clampedH[2].roundToInt()}, dy=${clampedH[5].roundToInt()}, rot=$rotStr°"
+                            )
+                            edges.add(
+                                PairEdge(
+                                    pair.idxJ,
+                                    pair.idxI,
+                                    clampedH,
+                                    inlierCount,
+                                    clampedH[2],
+                                    clampedH[5],
+                                    rotDeg
+                                )
+                            )
+                            edges.add(
+                                PairEdge(
+                                    pair.idxI,
+                                    pair.idxJ,
+                                    invert3x3(clampedH),
+                                    inlierCount,
+                                    -clampedH[2],
+                                    -clampedH[5],
+                                    -rotDeg
+                                )
+                            )
                         }
                     } else {
                         inlierMask.release()
@@ -445,9 +530,12 @@ object PanoramaEngine {
                 val anchorIdx = selectCentralAnchor(n, edges)
                 logger.log("Anchor frame terpilih: Frame[$anchorIdx]")
 
-                // BFS traversal dari anchor untuk merangkai transformasi global tiap frame
                 val globalTransforms = arrayOfNulls<DoubleArray>(n)
-                globalTransforms[anchorIdx] = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+                globalTransforms[anchorIdx] = doubleArrayOf(
+                    1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0
+                )
                 val queue = ArrayDeque<Int>()
                 queue.add(anchorIdx)
 
@@ -465,7 +553,7 @@ object PanoramaEngine {
 
                 val connectedCount = globalTransforms.count { it != null }
                 if (connectedCount < 2) {
-                    logger.log("Stage2[f=${focal.roundToInt()}] gagal merangkai graf ($connectedCount/$n terhubung).")
+                    logger.log("Stage2[f=${focal.roundToInt()}] gagal merangkai graf ($connectedCount/$n).")
                     continue
                 }
 
@@ -483,7 +571,6 @@ object PanoramaEngine {
 
     private fun extractFocalCandidates(sampleFrame: Mat): List<Double> {
         val longEdge = max(sampleFrame.cols(), sampleFrame.rows()).toDouble()
-        // Estimasi fokal umum kamera smartphone (24mm - 28mm eq -> ~0.85x hingga 1.15x sisi terpanjang)
         return listOf(longEdge * 0.95, longEdge * 0.80, longEdge * 1.15)
     }
 
@@ -515,11 +602,27 @@ object PanoramaEngine {
         mapY.put(0, 0, yBuf)
 
         val dst = Mat()
-        Imgproc.remap(src, dst, mapX, mapY, Imgproc.INTER_LINEAR, Core.BORDER_CONSTANT, Scalar(0.0, 0.0, 0.0))
+        Imgproc.remap(
+            src,
+            dst,
+            mapX,
+            mapY,
+            Imgproc.INTER_LINEAR,
+            Core.BORDER_CONSTANT,
+            Scalar(0.0, 0.0, 0.0)
+        )
 
         val onesMask = Mat(h, w, CvType.CV_8UC1, Scalar(255.0))
         val validMask = Mat()
-        Imgproc.remap(onesMask, validMask, mapX, mapY, Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, Scalar(0.0))
+        Imgproc.remap(
+            onesMask,
+            validMask,
+            mapX,
+            mapY,
+            Imgproc.INTER_NEAREST,
+            Core.BORDER_CONSTANT,
+            Scalar(0.0)
+        )
 
         mapX.release()
         mapY.release()
@@ -531,7 +634,6 @@ object PanoramaEngine {
         if (mode != StitchMode.PANORAMA) return h
         val scaleX = hypot(h[0], h[3]).coerceIn(0.92, 1.08)
         val rawRot = atan2(h[3], h[0])
-        // Redam rotasi ekstrem (> 0.035 rad ~ 2 derajat) untuk mencegah kemiringan kanvas berantai
         val clampedRot = rawRot.coerceIn(-0.035, 0.035)
         val c = scaleX * cos(clampedRot)
         val s = scaleX * sin(clampedRot)
@@ -587,7 +689,6 @@ object PanoramaEngine {
         var canvasH = ceil(maxY - minY).toInt()
         if (canvasW <= 0 || canvasH <= 0) return null
 
-        // Skala kanvas bila melebihi batas aman tekstur GPU sebelum alokasi buffer float
         var preScale = 1.0
         val longest = max(canvasW, canvasH).toDouble()
         if (longest > SAFE_MAX_TEXTURE_EDGE) {
@@ -600,7 +701,8 @@ object PanoramaEngine {
 
         canvasW = max(1, (canvasW * preScale).roundToInt())
         canvasH = max(1, (canvasH * preScale).roundToInt())
-        logger.log("Stage2 Canvas: ${canvasW}x${canvasH} (preScale=${String.format(Locale.US, "%.3f", preScale)})")
+        val scaleStr = String.format(Locale.US, "%.3f", preScale)
+        logger.log("Stage2 Canvas: ${canvasW}x${canvasH} (preScale=$scaleStr)")
 
         val accumColor = Mat.zeros(canvasH, canvasW, CvType.CV_32FC3)
         val accumWeight = Mat.zeros(canvasH, canvasW, CvType.CV_32FC1)
@@ -619,14 +721,28 @@ object PanoramaEngine {
 
                 val warpedBgr = Mat()
                 val warpedMask = Mat()
-                Imgproc.warpPerspective(frames[i].bgr, warpedBgr, hMat, canvasSize, Imgproc.INTER_LINEAR, Core.BORDER_CONSTANT, Scalar(0.0, 0.0, 0.0))
-                Imgproc.warpPerspective(frames[i].validMask, warpedMask, hMat, canvasSize, Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, Scalar(0.0))
+                Imgproc.warpPerspective(
+                    frames[i].bgr,
+                    warpedBgr,
+                    hMat,
+                    canvasSize,
+                    Imgproc.INTER_LINEAR,
+                    Core.BORDER_CONSTANT,
+                    Scalar(0.0, 0.0, 0.0)
+                )
+                Imgproc.warpPerspective(
+                    frames[i].validMask,
+                    warpedMask,
+                    hMat,
+                    canvasSize,
+                    Imgproc.INTER_NEAREST,
+                    Core.BORDER_CONSTANT,
+                    Scalar(0.0)
+                )
                 hMat.release()
 
-                // Kompensasi kecerahan/eksposur terhadap area yang sudah terisi di kanvas
                 compensateExposureInOverlap(warpedBgr, warpedMask, accumColor, accumWeight)
 
-                // Bobot jarak (distance transform) untuk feather blending halus di batas overlap
                 val distWeight = Mat()
                 Imgproc.distanceTransform(warpedMask, distWeight, Imgproc.DIST_L2, 3)
                 Core.add(distWeight, Scalar(1.0), distWeight)
@@ -704,9 +820,21 @@ object PanoramaEngine {
         val refMean = Core.mean(currentRef8U, overlapMask)
         val newMean = Core.mean(warpedBgr, overlapMask)
 
-        val gainB = if (newMean.`val`[0] > 5.0) (refMean.`val`[0] / newMean.`val`[0]).coerceIn(0.75, 1.30) else 1.0
-        val gainG = if (newMean.`val`[1] > 5.0) (refMean.`val`[1] / newMean.`val`[1]).coerceIn(0.75, 1.30) else 1.0
-        val gainR = if (newMean.`val`[2] > 5.0) (refMean.`val`[2] / newMean.`val`[2]).coerceIn(0.75, 1.30) else 1.0
+        val gainB = if (newMean.`val`[0] > 5.0) {
+            (refMean.`val`[0] / newMean.`val`[0]).coerceIn(0.75, 1.30)
+        } else {
+            1.0
+        }
+        val gainG = if (newMean.`val`[1] > 5.0) {
+            (refMean.`val`[1] / newMean.`val`[1]).coerceIn(0.75, 1.30)
+        } else {
+            1.0
+        }
+        val gainR = if (newMean.`val`[2] > 5.0) {
+            (refMean.`val`[2] / newMean.`val`[2]).coerceIn(0.75, 1.30)
+        } else {
+            1.0
+        }
 
         val channels = ArrayList<Mat>(3)
         Core.split(warpedBgr, channels)
@@ -752,4 +880,459 @@ object PanoramaEngine {
         }
         mask.release()
 
-        if (topYs.size < 10
+        if (topYs.size < 10) return src
+        val slopeTop = fitLineSlope(topYs)
+        val slopeBot = fitLineSlope(botYs)
+        val avgSlope = (slopeTop + slopeBot) / 2.0
+        val angleDeg = Math.toDegrees(atan2(avgSlope, 1.0)).coerceIn(-4.0, 4.0)
+
+        if (abs(angleDeg) < 0.25) return src
+
+        val angleStr = String.format(Locale.US, "%.2f", angleDeg)
+        logger.log("Horizon Leveling: koreksi kemiringan $angleStr°")
+        val rotMat = Imgproc.getRotationMatrix2D(Point(w / 2.0, h / 2.0), angleDeg, 1.0)
+        val dst = Mat()
+        Imgproc.warpAffine(
+            src,
+            dst,
+            rotMat,
+            Size(w.toDouble(), h.toDouble()),
+            Imgproc.INTER_LINEAR,
+            Core.BORDER_CONSTANT,
+            Scalar(0.0, 0.0, 0.0)
+        )
+        rotMat.release()
+        return dst
+    }
+
+    private fun fitLineSlope(pts: List<Pair<Double, Double>>): Double {
+        val meanX = pts.map { it.first }.average()
+        val meanY = pts.map { it.second }.average()
+        var num = 0.0
+        var den = 0.0
+        for ((x, y) in pts) {
+            num += (x - meanX) * (y - meanY)
+            den += (x - meanX) * (x - meanX)
+        }
+        return if (abs(den) < 1e-6) 0.0 else num / den
+    }
+
+    private fun buildExteriorValidMask(bgr: Mat): Mat {
+        val h = bgr.rows()
+        val w = bgr.cols()
+        val gray = Mat()
+        Imgproc.cvtColor(bgr, gray, Imgproc.COLOR_BGR2GRAY)
+
+        val grayData = ByteArray(w * h)
+        gray.get(0, 0, grayData)
+        gray.release()
+
+        val state = ByteArray(w * h)
+        val queue = IntArray(w * h)
+        var head = 0
+        var tail = 0
+
+        fun tryEnqueue(x: Int, y: Int) {
+            if (x < 0 || x >= w || y < 0 || y >= h) return
+            val idx = y * w + x
+            if (state[idx].toInt() != 0) return
+            val lum = grayData[idx].toInt() and 0xFF
+            if (lum <= 4) {
+                state[idx] = 1
+                queue[tail++] = idx
+            }
+        }
+
+        for (x in 0 until w) {
+            tryEnqueue(x, 0)
+            tryEnqueue(x, h - 1)
+        }
+        for (y in 0 until h) {
+            tryEnqueue(0, y)
+            tryEnqueue(w - 1, y)
+        }
+
+        while (head < tail) {
+            val curr = queue[head++]
+            val cx = curr % w
+            val cy = curr / w
+            tryEnqueue(cx - 1, cy)
+            tryEnqueue(cx + 1, cy)
+            tryEnqueue(cx, cy - 1)
+            tryEnqueue(cx, cy + 1)
+        }
+
+        val validBytes = ByteArray(w * h) { idx ->
+            if (state[idx].toInt() == 1) 0.toByte() else 255.toByte()
+        }
+        val mask = Mat(h, w, CvType.CV_8UC1)
+        mask.put(0, 0, validBytes)
+        return mask
+    }
+
+    private fun cropPanoramaBorders(src: Mat, logger: RenderLogger): Mat {
+        val w = src.cols()
+        val h = src.rows()
+        val validMask = buildExteriorValidMask(src)
+        val maskBytes = ByteArray(w * h)
+        validMask.get(0, 0, maskBytes)
+        validMask.release()
+
+        var top = 0
+        var bottom = h - 1
+        var left = 0
+        var right = w - 1
+
+        fun rowCoverage(y: Int, l: Int, r: Int): Double {
+            var count = 0
+            val span = max(1, r - l + 1)
+            for (x in l..r) {
+                if (maskBytes[y * w + x] != 0.toByte()) count++
+            }
+            return count.toDouble() / span
+        }
+
+        fun colCoverage(x: Int, t: Int, b: Int): Double {
+            var count = 0
+            val span = max(1, b - t + 1)
+            for (y in t..b) {
+                if (maskBytes[y * w + x] != 0.toByte()) count++
+            }
+            return count.toDouble() / span
+        }
+
+        var changed = true
+        while (changed && bottom - top > 40 && right - left > 40) {
+            changed = false
+            if (rowCoverage(top, left, right) < 0.985) { top++; changed = true }
+            if (rowCoverage(bottom, left, right) < 0.985) { bottom--; changed = true }
+            if (colCoverage(left, top, bottom) < 0.985) { left++; changed = true }
+            if (colCoverage(right, top, bottom) < 0.985) { right--; changed = true }
+        }
+
+        val cropW = right - left + 1
+        val cropH = bottom - top + 1
+        if (cropW <= 40 || cropH <= 40 || (cropW == w && cropH == h)) return src
+
+        logger.log("Auto-Crop: ${w}x${h} -> ${cropW}x${cropH} (offset=$left,$top)")
+        val roi = Mat(src, Rect(left, top, cropW, cropH))
+        val cloned = roi.clone()
+        roi.release()
+        return cloned
+    }
+
+    private fun enforceSafeGpuBounds(src: Mat, logger: RenderLogger): Mat {
+        val w = src.cols()
+        val h = src.rows()
+        val longest = max(w, h).toDouble()
+        val area = w.toDouble() * h.toDouble()
+
+        var scale = 1.0
+        if (longest > SAFE_MAX_TEXTURE_EDGE) {
+            scale = min(scale, SAFE_MAX_TEXTURE_EDGE / longest)
+        }
+        if (area * scale * scale > SAFE_MAX_CANVAS_PIXELS) {
+            scale = min(scale, sqrt(SAFE_MAX_CANVAS_PIXELS / area))
+        }
+
+        if (scale >= 0.999) return src
+
+        val targetW = max(1, (w * scale).roundToInt())
+        val targetH = max(1, (h * scale).roundToInt())
+        logger.log("GPU Texture Clamp: ${w}x${h} -> ${targetW}x${targetH} (INTER_AREA)")
+
+        val resized = Mat()
+        Imgproc.resize(
+            src,
+            resized,
+            Size(targetW.toDouble(), targetH.toDouble()),
+            0.0,
+            0.0,
+            Imgproc.INTER_AREA
+        )
+        return resized
+    }
+
+    // =========================================================================
+    // DECODE ORIENTASI EXIF & EKSPOR HEIC (HEIFWRITER) / JPEG KE GALERI
+    // =========================================================================
+    private fun decodeOrientedBitmap(
+        context: Context,
+        uri: Uri,
+        maxLongEdgePx: Int
+    ): Bitmap? {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                    val srcW = info.size.width
+                    val srcH = info.size.height
+                    val longest = max(srcW, srcH)
+                    if (longest > maxLongEdgePx) {
+                        val ratio = maxLongEdgePx.toDouble() / longest.toDouble()
+                        decoder.setTargetSize(
+                            max(1, (srcW * ratio).roundToInt()),
+                            max(1, (srcH * ratio).roundToInt())
+                        )
+                    }
+                }
+            } else {
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, boundsOpts)
+                }
+                val longest = max(boundsOpts.outWidth, boundsOpts.outHeight)
+                var sampleSize = 1
+                while (longest / sampleSize > maxLongEdgePx * 2) {
+                    sampleSize *= 2
+                }
+
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val rawBmp = context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOpts)
+                } ?: return null
+
+                val orientation = context.contentResolver.openInputStream(uri)?.use {
+                    ExifInterface(it).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                }
+
+                val currentLong = max(rawBmp.width, rawBmp.height)
+                if (currentLong > maxLongEdgePx) {
+                    val scale = maxLongEdgePx.toFloat() / currentLong.toFloat()
+                    matrix.postScale(scale, scale)
+                }
+
+                if (!matrix.isIdentity) {
+                    val rotated = Bitmap.createBitmap(
+                        rawBmp,
+                        0,
+                        0,
+                        rawBmp.width,
+                        rawBmp.height,
+                        matrix,
+                        true
+                    )
+                    if (rotated !== rawBmp) rawBmp.recycle()
+                    rotated
+                } else {
+                    rawBmp
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "decodeOrientedBitmap failed: ${e.message}")
+            null
+        }
+    }
+
+    suspend fun savePanoramaToGallery(
+        context: Context,
+        bitmap: Bitmap,
+        preferredFormat: ExportFormat
+    ): SaveResult = withContext(Dispatchers.IO) {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+        if (preferredFormat == ExportFormat.HEIC && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val tempHeic = File(context.cacheDir, "cebongramic_$stamp.heic")
+            try {
+                val evenW = bitmap.width - (bitmap.width % 2)
+                val evenH = bitmap.height - (bitmap.height % 2)
+                val encBitmap = if (evenW != bitmap.width || evenH != bitmap.height) {
+                    Bitmap.createBitmap(bitmap, 0, 0, evenW, evenH)
+                } else {
+                    bitmap
+                }
+
+                val writer = HeifWriter.Builder(
+                    tempHeic.absolutePath,
+                    encBitmap.width,
+                    encBitmap.height,
+                    HeifWriter.INPUT_MODE_BITMAP
+                )
+                    .setQuality(92)
+                    .setMaxImages(1)
+                    .build()
+                writer.start()
+                writer.addBitmap(encBitmap)
+                writer.stop(5000)
+                writer.close()
+
+                if (encBitmap !== bitmap) encBitmap.recycle()
+
+                if (tempHeic.exists() && tempHeic.length() > 0L) {
+                    val savedPath = writeFileToPictures(
+                        context,
+                        tempHeic,
+                        "CebongRamic_$stamp.heic",
+                        ExportFormat.HEIC.mimeType
+                    )
+                    tempHeic.delete()
+                    return@withContext SaveResult(
+                        savedPath = savedPath,
+                        actualFormat = ExportFormat.HEIC
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "HeifWriter fallback to JPEG: ${e.message}")
+                tempHeic.delete()
+            }
+
+            val jpegPath = saveBitmapAsJpeg(context, bitmap, "CebongRamic_$stamp.jpg")
+            return@withContext SaveResult(
+                savedPath = jpegPath,
+                actualFormat = ExportFormat.JPEG,
+                fallbackNote = "Encoder HEIC perangkat menolak dimensi " +
+                    "${bitmap.width}x${bitmap.height}; dialihkan otomatis ke JPEG 96%."
+            )
+        }
+
+        val jpegPath = saveBitmapAsJpeg(context, bitmap, "CebongRamic_$stamp.jpg")
+        SaveResult(savedPath = jpegPath, actualFormat = ExportFormat.JPEG)
+    }
+
+    private fun saveBitmapAsJpeg(
+        context: Context,
+        bitmap: Bitmap,
+        fileName: String
+    ): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, ExportFormat.JPEG.mimeType)
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/CebongRamic"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            )
+            if (uri != null) {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+                return "Pictures/CebongRamic/$fileName"
+            }
+        }
+
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            "CebongRamic"
+        )
+        if (!dir.exists()) dir.mkdirs()
+        val outFile = File(dir, fileName)
+        FileOutputStream(outFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 96, it) }
+        return outFile.absolutePath
+    }
+
+    private fun writeFileToPictures(
+        context: Context,
+        srcFile: File,
+        displayName: String,
+        mimeType: String
+    ): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/CebongRamic"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            )
+            if (uri != null) {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { input -> input.copyTo(out) }
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                context.contentResolver.update(uri, values, null, null)
+                return "Pictures/CebongRamic/$displayName"
+            }
+        }
+
+        val dir = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            "CebongRamic"
+        )
+        if (!dir.exists()) dir.mkdirs()
+        val destFile = File(dir, displayName)
+        srcFile.copyTo(destFile, overwrite = true)
+        return destFile.absolutePath
+    }
+
+    // =========================================================================
+    // UTILITAS MATRIKS 3x3
+    // =========================================================================
+    private fun multiply3x3(a: DoubleArray, b: DoubleArray): DoubleArray {
+        val out = DoubleArray(9)
+        for (r in 0 until 3) {
+            for (c in 0 until 3) {
+                out[r * 3 + c] = a[r * 3] * b[c] +
+                    a[r * 3 + 1] * b[3 + c] +
+                    a[r * 3 + 2] * b[6 + c]
+            }
+        }
+        return out
+    }
+
+    private fun invert3x3(m: DoubleArray): DoubleArray {
+        val a = m[0]
+        val b = m[1]
+        val c = m[2]
+        val d = m[3]
+        val e = m[4]
+        val f = m[5]
+        val g = m[6]
+        val h = m[7]
+        val i = m[8]
+
+        val c00 = e * i - f * h
+        val c01 = -(d * i - f * g)
+        val c02 = d * h - e * g
+        val c10 = -(b * i - c * h)
+        val c11 = a * i - c * g
+        val c12 = -(a * h - b * g)
+        val c20 = b * f - c * e
+        val c21 = -(a * f - c * d)
+        val c22 = a * e - b * d
+
+        val det = a * c00 + b * c01 + c * c02
+        if (abs(det) < 1e-12) {
+            return doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+        }
+        val invDet = 1.0 / det
+
+        return doubleArrayOf(
+            c00 * invDet, c10 * invDet, c20 * invDet,
+            c01 * invDet, c11 * invDet, c21 * invDet,
+            c02 * invDet, c12 * invDet, c22 * invDet
+        )
+    }
+}
