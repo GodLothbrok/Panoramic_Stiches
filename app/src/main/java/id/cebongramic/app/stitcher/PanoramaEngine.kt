@@ -244,10 +244,6 @@ object PanoramaEngine {
         return Bitmap.createBitmap(dstPixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    /**
-     * Estimasi translasi & rotasi antar-frame berdekatan memakai blok gradien/luma
-     * (bebas ketergantungan API ORB/BFMatcher yang berbeda antar AAR).
-     */
     private fun estimateAdjacentTransforms(
         frames: List<Bitmap>,
         logger: RenderLogger
@@ -256,21 +252,21 @@ object PanoramaEngine {
         for (i in 1 until frames.size) {
             val prev = frames[i - 1]
             val curr = frames[i]
-            val (dx, dy, rotDeg, inliers, total) = estimateShiftFallback(prev, curr)
+            val est = estimateShiftFallback(prev, curr)
             val sanitized = Stage2Stabilizer.sanitizePairTransform(
                 fromIndex = i,
                 toIndex = i - 1,
-                rawDx = dx,
-                rawDy = dy,
-                rawRotRad = Stage2Stabilizer.degToRad(rotDeg),
-                inliers = inliers,
-                totalMatches = total
+                rawDx = est.dx,
+                rawDy = est.dy,
+                rawRotRad = Stage2Stabilizer.degToRad(est.rotDeg),
+                inliers = est.inliers,
+                totalMatches = est.total
             )
             logger.log(
                 "Match($i->${i - 1}): inliers=${sanitized.inliers}/${sanitized.totalMatches}, " +
                     "dx=${sanitized.dx.roundToInt()}, dy=${sanitized.dy.roundToInt()}, " +
                     "rot=${String.format("%.2f", Stage2Stabilizer.radToDeg(sanitized.rotRad))}°" +
-                    (if (sanitized.isFallbackTranslation) " [rot-fallback]" else "")
+                    (if (sanitized.isFallbackTranslation) " [rot-fallback fallbackReason=${est.fallbackReason}]" else "")
             )
             results += sanitized
         }
@@ -282,7 +278,8 @@ object PanoramaEngine {
         val dy: Double,
         val rotDeg: Double,
         val inliers: Int,
-        val total: Int
+        val total: Int,
+        val fallbackReason: String
     )
 
     private fun estimateShiftFallback(ref: Bitmap, target: Bitmap): ShiftEstimate {
@@ -308,8 +305,8 @@ object PanoramaEngine {
         var bestCount = 0
 
         for (sx in minShiftX..maxShiftX step 2) {
-            val rStart = max(0, sx)
-            val rEnd = min(sampleW, sampleW + sx)
+            val rStart = max(0, -sx)
+            val rEnd = min(sampleW, sampleW - sx)
             if (rEnd - rStart < minOverlapCols) continue
 
             for (sy in searchRangeY step 2) {
@@ -321,7 +318,7 @@ object PanoramaEngine {
                     val rRow = y * sampleW
                     val tRow = ty * sampleW
                     for (rx in rStart until rEnd step 2) {
-                        val tx = rx - sx
+                        val tx = rx + sx
                         if (tx !in 0 until sampleW) continue
                         sad += abs(rLuma[rRow + rx] - tLuma[tRow + tx])
                         count++
@@ -343,7 +340,7 @@ object PanoramaEngine {
         val scaleY = ref.height.toDouble() / sampleH.toDouble()
         val fallbackDx = sampleW * 0.65 * scaleX
 
-        val matched = bestCount > 0 && bestAvgSad < 45.0
+        val matched = bestCount > 0 && bestAvgSad < 72.0
         val dx = if (matched) bestShiftX * scaleX else fallbackDx
         val dy = if (matched) (bestShiftY * scaleY).coerceIn(-ref.height * 0.18, ref.height * 0.18) else 0.0
         val rotDeg = if (matched) {
@@ -352,7 +349,12 @@ object PanoramaEngine {
             0.0
         }
         val inliers = if (matched) 32 else 12
-        return ShiftEstimate(dx, dy, rotDeg, inliers, 80)
+        val reason = when {
+            bestCount == 0 -> "NO_OVERLAP"
+            bestAvgSad >= 72.0 -> "SAD_THRESHOLD(${String.format("%.1f", bestAvgSad)})"
+            else -> "NONE"
+        }
+        return ShiftEstimate(dx, dy, rotDeg, inliers, 80, reason)
     }
 
     private fun toLuma(bmp: Bitmap): FloatArray {
@@ -434,13 +436,11 @@ object PanoramaEngine {
         var maxRight = frames.indices.maxOf { i -> shifted[i].first + frames[i].width }
         var maxBottom = frames.indices.maxOf { i -> shifted[i].second + frames[i].height }
 
-        // Guard anti-tumpuk: jika rentang X terlalu sempit untuk multi-frame panorama,
-        // sebarkan offset horizontal secara bertahap dari anchor tengah.
         if (frames.size >= 2 && maxRight <= (maxFrameW * 1.15).roundToInt()) {
             val anchor = Stage2Stabilizer.selectBalancedAnchor(frames.size)
             val stepX = (maxFrameW * 0.62).roundToInt().coerceAtLeast(1)
             val fallbackOffsets = frames.indices.map { i ->
-                val dx = (i - anchor) * stepX
+                val dx = -(i - anchor) * stepX
                 val dy = poses[i].y.roundToInt().coerceIn(-frames[i].height / 6, frames[i].height / 6)
                 dx to dy
             }
@@ -716,15 +716,16 @@ object Stage2Stabilizer {
         val poses = MutableList(frameCount) { Pose2D(0.0, 0.0, 0.0) }
         val byPair = pairs.associateBy { it.fromIndex to it.toIndex }
 
+        // Arah kanan->kiri sesuai urutan indeks 1000045792 -> 1000045786
         for (i in (anchorIndex + 1) until frameCount) {
             val edge = byPair[i to (i - 1)]
             val prev = poses[i - 1]
             val stepX = edge?.dx ?: 0.0
             val stepY = edge?.dy ?: 0.0
             poses[i] = Pose2D(
-                x = prev.x + stepX,
+                x = prev.x - stepX,
                 y = prev.y + stepY,
-                rotRad = (prev.rotRad + (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
+                rotRad = (prev.rotRad - (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
             )
         }
         for (i in (anchorIndex - 1) downTo 0) {
@@ -733,9 +734,9 @@ object Stage2Stabilizer {
             val stepX = edge?.dx ?: 0.0
             val stepY = edge?.dy ?: 0.0
             poses[i] = Pose2D(
-                x = next.x - stepX,
+                x = next.x + stepX,
                 y = next.y - stepY,
-                rotRad = (next.rotRad - (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
+                rotRad = (next.rotRad + (edge?.rotRad ?: 0.0)).coerceIn(-MAX_ROT_RAD, MAX_ROT_RAD)
             )
         }
 
