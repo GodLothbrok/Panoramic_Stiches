@@ -1,7 +1,9 @@
 package id.cebongramic.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,7 +40,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -74,8 +79,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import id.cebongramic.app.stitcher.ExportFormat
 import id.cebongramic.app.stitcher.PanoramaEngine
 import id.cebongramic.app.stitcher.ResolutionTier
@@ -102,12 +109,8 @@ class MainActivity : ComponentActivity() {
                 onBackground = Color(0xFFF1F5F9),
                 onSurface = Color(0xFFE2E8F0)
             )
-
             MaterialTheme(colorScheme = studioColors) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     CebongRamicScreen(openCvReady = openCvReady)
                 }
             }
@@ -118,63 +121,33 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun CebongChainEmblem(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val strokeW = w * 0.068f
-
-        // Kecebong Kiri (Cyan) melingkar ke tengah
+        val w = size.width; val h = size.height; val strokeW = w * 0.068f
         val leftTail = Path().apply {
             moveTo(w * 0.22f, h * 0.42f)
             cubicTo(w * 0.28f, h * 0.24f, w * 0.44f, h * 0.27f, w * 0.47f, h * 0.46f)
             cubicTo(w * 0.50f, h * 0.65f, w * 0.36f, h * 0.78f, w * 0.24f, h * 0.70f)
         }
         drawPath(leftTail, color = Color(0xFF38BDF8), style = Stroke(width = strokeW, cap = StrokeCap.Round))
-        drawOval(
-            color = Color(0xFF38BDF8),
-            topLeft = Offset(w * 0.11f, h * 0.35f),
-            size = Size(w * 0.20f, h * 0.17f)
-        )
-        drawCircle(
-            color = Color(0xFF0B1320),
-            radius = w * 0.022f,
-            center = Offset(w * 0.17f, h * 0.41f)
-        )
+        drawOval(color = Color(0xFF38BDF8), topLeft = Offset(w * 0.11f, h * 0.35f), size = Size(w * 0.20f, h * 0.17f))
+        drawCircle(color = Color(0xFF0B1320), radius = w * 0.022f, center = Offset(w * 0.17f, h * 0.41f))
 
-        // Kecebong Tengah (Emerald) mengait kiri dan kanan
         val centerTail = Path().apply {
             moveTo(w * 0.46f, h * 0.62f)
             cubicTo(w * 0.39f, h * 0.48f, w * 0.43f, h * 0.30f, w * 0.53f, h * 0.29f)
             cubicTo(w * 0.63f, h * 0.28f, w * 0.69f, h * 0.46f, w * 0.62f, h * 0.61f)
         }
         drawPath(centerTail, color = Color(0xFF34D399), style = Stroke(width = strokeW, cap = StrokeCap.Round))
-        drawOval(
-            color = Color(0xFF34D399),
-            topLeft = Offset(w * 0.43f, h * 0.55f),
-            size = Size(w * 0.20f, h * 0.17f)
-        )
-        drawCircle(
-            color = Color(0xFF0B1320),
-            radius = w * 0.022f,
-            center = Offset(w * 0.49f, h * 0.62f)
-        )
+        drawOval(color = Color(0xFF34D399), topLeft = Offset(w * 0.43f, h * 0.55f), size = Size(w * 0.20f, h * 0.17f))
+        drawCircle(color = Color(0xFF0B1320), radius = w * 0.022f, center = Offset(w * 0.49f, h * 0.62f))
 
-        // Kecebong Kanan (Toska) melingkar mengait rantai tengah
         val rightTail = Path().apply {
             moveTo(w * 0.78f, h * 0.42f)
             cubicTo(w * 0.72f, h * 0.24f, w * 0.56f, h * 0.27f, w * 0.53f, h * 0.46f)
             cubicTo(w * 0.50f, h * 0.65f, w * 0.64f, h * 0.78f, w * 0.76f, h * 0.70f)
         }
         drawPath(rightTail, color = Color(0xFF22D3EE), style = Stroke(width = strokeW, cap = StrokeCap.Round))
-        drawOval(
-            color = Color(0xFF22D3EE),
-            topLeft = Offset(w * 0.69f, h * 0.35f),
-            size = Size(w * 0.20f, h * 0.17f)
-        )
-        drawCircle(
-            color = Color(0xFF0B1320),
-            radius = w * 0.022f,
-            center = Offset(w * 0.83f, h * 0.41f)
-        )
+        drawOval(color = Color(0xFF22D3EE), topLeft = Offset(w * 0.69f, h * 0.35f), size = Size(w * 0.20f, h * 0.17f))
+        drawCircle(color = Color(0xFF0B1320), radius = w * 0.022f, center = Offset(w * 0.83f, h * 0.41f))
     }
 }
 
@@ -195,6 +168,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
     var outcome by remember { mutableStateOf<StitchOutcome?>(null) }
     var isSaving by remember { mutableStateOf(false) }
     var lastSavedInfo by remember { mutableStateOf<String?>(null) }
+    var savedLogPath by remember { mutableStateOf<String?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
@@ -203,8 +177,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
             val remainingSlots = 10 - selectedUris.size
             if (remainingSlots > 0) {
                 selectedUris.addAll(uris.take(remainingSlots))
-                outcome = null
-                lastSavedInfo = null
+                outcome = null; lastSavedInfo = null; savedLogPath = null
             } else {
                 Toast.makeText(context, "Maksimal 10 foto sudah tercapai.", Toast.LENGTH_SHORT).show()
             }
@@ -234,23 +207,15 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                     }
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
+                        Text("CebongRamic", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            text = "CebongRamic",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = if (openCvReady) "OpenCV 4.10.0 • HEIC & JPEG • Maks. 10 Foto"
-                            else "OpenCV Native Gagal Dimuat",
+                            text = if (openCvReady) "OpenCV 4.10.0 • Hybrid Stitcher • Log Diagnostik" else "OpenCV Native Gagal Dimuat",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (openCvReady) MaterialTheme.colorScheme.secondary else Color(0xFFF87171)
                         )
                     }
                 }
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
-                ) {
+                Surface(shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
                     Text(
                         text = "${selectedUris.size}/10 Foto",
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -271,28 +236,17 @@ fun CebongRamicScreen(openCvReady: Boolean) {
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // 1. Kartu Pemilihan Foto
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(14.dp)
-            ) {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp)) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "1. Antrean Foto HEIC / JPEG (Overlap 25–35%)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text("1. Antrean Foto HEIC / JPEG (Overlap 25–35%)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         if (selectedUris.isNotEmpty()) {
                             OutlinedButton(
-                                onClick = {
-                                    selectedUris.clear()
-                                    outcome = null
-                                    lastSavedInfo = null
-                                },
+                                onClick = { selectedUris.clear(); outcome = null; lastSavedInfo = null; savedLogPath = null },
                                 enabled = !isProcessing,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
@@ -304,23 +258,15 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-
                     Button(
-                        onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        },
+                        onClick = { photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                         enabled = !isProcessing && selectedUris.size < 10,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp)
                     ) {
                         Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (selectedUris.isEmpty()) "Pilih 2–10 Foto (HEIC / JPG) dari Galeri"
-                            else "Tambah Foto (${10 - selectedUris.size} slot tersisa)"
-                        )
+                        Text(if (selectedUris.isEmpty()) "Pilih 2–10 Foto (HEIC / JPG) dari Galeri" else "Tambah Foto (${10 - selectedUris.size} slot tersisa)")
                     }
 
                     if (selectedUris.isNotEmpty()) {
@@ -331,11 +277,7 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                                     uri = uri,
                                     index = idx + 1,
                                     enabled = !isProcessing,
-                                    onRemove = {
-                                        selectedUris.removeAt(idx)
-                                        outcome = null
-                                        lastSavedInfo = null
-                                    }
+                                    onRemove = { selectedUris.removeAt(idx); outcome = null; lastSavedInfo = null; savedLogPath = null }
                                 )
                             }
                         }
@@ -344,19 +286,9 @@ fun CebongRamicScreen(openCvReady: Boolean) {
             }
 
             // 2. Pengaturan Mesin Stitching
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = "2. Parameter Proyeksi & Koreksi Distorsi",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp)) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("2. Parameter Proyeksi & Koreksi Distorsi", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
 
                     Text("Mode Jahitan:", style = MaterialTheme.typography.labelMedium, color = Color(0xFF94A3B8))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -382,44 +314,20 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Koreksi Horizon (Wave Correction)", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Meluruskan lengkungan perspektif panorama lebar",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8)
-                            )
+                            Text("Meluruskan lengkungan perspektif panorama lebar", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                         }
-                        Switch(
-                            checked = waveCorrection,
-                            onCheckedChange = { waveCorrection = it },
-                            enabled = !isProcessing
-                        )
+                        Switch(checked = waveCorrection, onCheckedChange = { waveCorrection = it }, enabled = !isProcessing)
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Auto-Crop Tepian Hitam", style = MaterialTheme.typography.bodyMedium)
-                            Text(
-                                "Memangkas area kosong hasil proyeksi silindris otomatis",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8)
-                            )
+                            Text("Memangkas area kosong hasil proyeksi silindris otomatis", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
                         }
-                        Switch(
-                            checked = autoCrop,
-                            onCheckedChange = { autoCrop = it },
-                            enabled = !isProcessing
-                        )
+                        Switch(checked = autoCrop, onCheckedChange = { autoCrop = it }, enabled = !isProcessing)
                     }
                 }
             }
@@ -427,253 +335,18 @@ fun CebongRamicScreen(openCvReady: Boolean) {
             // 3. Tombol Eksekusi Utama
             Button(
                 onClick = {
-                    isProcessing = true
-                    outcome = null
-                    lastSavedInfo = null
+                    isProcessing = true; outcome = null; lastSavedInfo = null; savedLogPath = null
                     progressText = "Menyiapkan mesin CebongRamic..."
                     scope.launch {
-                        val res = PanoramaEngine.stitchUris(
+                        outcome = PanoramaEngine.stitchUris(
                             context = context,
                             uris = selectedUris.toList(),
-                            config = StitchConfig(
-                                mode = stitchMode,
-                                resolutionTier = resolutionTier,
-                                waveCorrection = waveCorrection,
-                                autoCropBorders = autoCrop
-                            ),
-                            onProgress = { status ->
-                                progressText = status
-                            }
+                            config = StitchConfig(stitchMode, resolutionTier, waveCorrection, autoCrop),
+                            onProgress = { progressText = it }
                         )
-                        outcome = res
                         isProcessing = false
                     }
                 },
                 enabled = openCvReady && selectedUris.size >= 2 && !isProcessing,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = Color(0xFF064E3B)
-                )
-            ) {
-                if (isProcessing) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        strokeWidth = 2.5.dp,
-                        color = Color(0xFF064E3B)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text("Merangkai Panorama...", fontWeight = FontWeight.Bold)
-                } else {
-                    Icon(Icons.Rounded.AutoFixHigh, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Gabungkan ${selectedUris.size} Foto Menjadi Panorama",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            if (isProcessing && progressText.isNotEmpty()) {
-                Text(
-                    text = progressText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            // 4. Kartu Hasil, Pilihan Format Export (HEIC / JPEG) & Pratinjau Panorama
-            outcome?.let { result ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = if (result.success) "Hasil Panorama CebongRamic" else "Status Penggabungan",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = if (result.success) MaterialTheme.colorScheme.secondary else Color(0xFFF87171)
-                        )
-
-                        Text(
-                            text = result.message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1)
-                        )
-
-                        result.bitmap?.let { panoBmp ->
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(220.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(Color.Black)
-                                    .horizontalScroll(rememberScrollState()),
-                                contentAlignment = Alignment.CenterStart
-                            ) {
-                                Image(
-                                    bitmap = panoBmp.asImageBitmap(),
-                                    contentDescription = "Hasil Panorama",
-                                    contentScale = ContentScale.FillHeight,
-                                    modifier = Modifier.height(220.dp)
-                                )
-                            }
-
-                            Text(
-                                text = "Geser gambar ke kiri/kanan untuk memeriksa detail sambungan.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF94A3B8)
-                            )
-
-                            Text(
-                                text = "Format Export:",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFF94A3B8)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ExportFormat.entries.forEach { fmt ->
-                                    FilterChip(
-                                        selected = exportFormat == fmt,
-                                        onClick = { exportFormat = fmt },
-                                        enabled = !isSaving,
-                                        label = { Text(fmt.label, style = MaterialTheme.typography.labelSmall) }
-                                    )
-                                }
-                            }
-
-                            Button(
-                                onClick = {
-                                    isSaving = true
-                                    scope.launch {
-                                        val saveRes = PanoramaEngine.savePanoramaToGallery(
-                                            context = context,
-                                            bitmap = panoBmp,
-                                            format = exportFormat
-                                        )
-                                        isSaving = false
-                                        saveRes.onSuccess { info ->
-                                            val note = info.fallbackNote?.let { "\n($it)" } ?: ""
-                                            val summary = "Tersimpan [${info.actualFormat.shortLabel}]: ${info.savedPath}$note"
-                                            lastSavedInfo = summary
-                                            Toast.makeText(
-                                                context,
-                                                summary,
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        }.onFailure { err ->
-                                            Toast.makeText(
-                                                context,
-                                                "Gagal menyimpan: ${err.localizedMessage}",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                        }
-                                    }
-                                },
-                                enabled = !isSaving,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Icon(Icons.Rounded.SaveAlt, contentDescription = null)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    if (isSaving) "Menyimpan ${exportFormat.shortLabel}..."
-                                    else "Simpan ke Galeri (${exportFormat.shortLabel})"
-                                )
-                            }
-
-                            lastSavedInfo?.let { savedText ->
-                                Text(
-                                    text = savedText,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.secondary
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UriThumbnailItem(
-    uri: Uri,
-    index: Int,
-    enabled: Boolean,
-    onRemove: () -> Unit
-) {
-    val context = LocalContext.current
-    var thumb by remember(uri) { mutableStateOf<Bitmap?>(null) }
-
-    LaunchedEffect(uri) {
-        thumb = withContext(Dispatchers.IO) {
-            try {
-                val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream, null, opts)
-                }
-            } catch (_: Exception) {
-                null
-            }
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .size(86.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF1E293B))
-            .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
-    ) {
-        thumb?.let { bmp ->
-            Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = "Foto $index",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
-            )
-        }
-
-        Surface(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(4.dp),
-            shape = CircleShape,
-            color = Color(0xCC0F172A)
-        ) {
-            Text(
-                text = "$index",
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = Color.White,
-                fontWeight = FontWeight.Bold
-            )
-        }
-
-        if (enabled) {
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .size(24.dp)
-                    .padding(2.dp)
-                    .background(Color(0xCC991B1B), CircleShape)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Hapus",
-                    tint = Color.White,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-        }
-    }
-}
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+                shape = RoundedCornerShape
