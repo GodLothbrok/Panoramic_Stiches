@@ -42,7 +42,6 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -114,7 +113,7 @@ object PanoramaEngine {
     private data class PairEdge(
         val fromIdx: Int,
         val toIdx: Int,
-        val hFromToTarget: DoubleArray, // 3x3 row-major homography: maps point in fromIdx -> toIdx
+        val hFromToTarget: DoubleArray,
         val inliers: Int
     )
 
@@ -350,7 +349,6 @@ object PanoramaEngine {
 
             onProgress("Menghitung kanvas panorama, kompensasi eksposur & feather blending...")
 
-            // Hitung bounding box global seluruh frame yang terhubung
             var minX = Double.POSITIVE_INFINITY
             var minY = Double.POSITIVE_INFINITY
             var maxX = Double.NEGATIVE_INFINITY
@@ -378,7 +376,6 @@ object PanoramaEngine {
             val rawCanvasW = ceil(maxX - minX).toInt().coerceAtLeast(1)
             val rawCanvasH = ceil(maxY - minY).toInt().coerceAtLeast(1)
 
-            // Batasi dimensi kanvas maksimal agar aman di memori perangkat (maks ~50 MP / 12.000 px)
             val maxEdgeLimit = 12000.0
             val maxAreaLimit = 50_000_000.0
             var canvasScale = 1.0
@@ -437,262 +434,3 @@ object PanoramaEngine {
                     val frameFloat = Mat()
                     warpedFrame.convertTo(frameFloat, CvType.CV_32FC3)
                     warpedFrame.release()
-
-                    // Kompensasi eksposur & white-balance pada area overlap
-                    if (stepIdx > 0) {
-                        compensateExposureInOverlap(accumBgr, accumWeight, frameFloat, warpedMask)
-                    }
-
-                    // Distance-transform feather weight agar sambungan mulus tanpa garis
-                    val distWeight = Mat()
-                    Imgproc.distanceTransform(warpedMask, distWeight, Imgproc.DIST_L2, 5)
-                    warpedMask.release()
-
-                    // Kuadratkan bobot jarak agar bagian tengah frame lebih dominan daripada tepi
-                    Core.multiply(distWeight, distWeight, distWeight)
-                    Core.add(distWeight, Scalar(1e-4), distWeight)
-
-                    val weight3C = Mat()
-                    Imgproc.cvtColor(distWeight, weight3C, Imgproc.COLOR_GRAY2BGR)
-
-                    val weightedFrame = Mat()
-                    Core.multiply(frameFloat, weight3C, weightedFrame)
-                    Core.add(accumBgr, weightedFrame, accumBgr)
-                    Core.add(accumWeight, distWeight, accumWeight)
-
-                    frameFloat.release()
-                    distWeight.release()
-                    weight3C.release()
-                    weightedFrame.release()
-                }
-
-                onProgress("Merender hasil akhir resolusi penuh...")
-                val finalWeight3C = Mat()
-                Imgproc.cvtColor(accumWeight, finalWeight3C, Imgproc.COLOR_GRAY2BGR)
-                Core.max(finalWeight3C, Scalar(1e-5, 1e-5, 1e-5), finalWeight3C)
-
-                val blendedFloat = Mat()
-                Core.divide(accumBgr, finalWeight3C, blendedFloat)
-                finalWeight3C.release()
-
-                val blendedBgr = Mat()
-                blendedFloat.convertTo(blendedBgr, CvType.CV_8UC3)
-                blendedFloat.release()
-
-                val croppedBgr = if (config.autoCropBorders) {
-                    cropBlackBorders(blendedBgr)
-                } else {
-                    blendedBgr.clone()
-                }
-                blendedBgr.release()
-
-                val outRgba = Mat()
-                Imgproc.cvtColor(croppedBgr, outRgba, Imgproc.COLOR_BGR2RGBA)
-                croppedBgr.release()
-
-                val resultBitmap = Bitmap.createBitmap(
-                    outRgba.cols(),
-                    outRgba.rows(),
-                    Bitmap.Config.ARGB_8888
-                )
-                Utils.matToBitmap(outRgba, resultBitmap)
-                outRgba.release()
-
-                val elapsed = System.currentTimeMillis() - startTime
-                val skippedNote = if (treeOrder.size < limitedUris.size) {
-                    " (${limitedUris.size - treeOrder.size} foto tanpa overlap dilewati)"
-                } else {
-                    ""
-                }
-
-                StitchOutcome(
-                    success = true,
-                    bitmap = resultBitmap,
-                    width = resultBitmap.width,
-                    height = resultBitmap.height,
-                    elapsedMs = elapsed,
-                    message = "CebongRamic berhasil menggabungkan ${treeOrder.size} foto$skippedNote menjadi${resultBitmap.width} × ${resultBitmap.height} px dalam${String.format(Locale.US, "%.2f", elapsed / 1000.0)} dtk."
-                )
-            } finally {
-                accumBgr.release()
-                accumWeight.release()
-            }
-        } catch (oom: OutOfMemoryError) {
-            StitchOutcome(
-                success = false,
-                elapsedMs = System.currentTimeMillis() - startTime,
-                message = "Memori penuh saat memproses resolusi tinggi. Coba ubah mode resolusi ke 'Seimbang (2400 px)'."
-            )
-        } catch (e: Exception) {
-            StitchOutcome(
-                success = false,
-                elapsedMs = System.currentTimeMillis() - startTime,
-                message = "Terjadi kesalahan: ${e.localizedMessage ?: "Unknown error"}"
-            )
-        } finally {
-            frames.forEach { it.release() }
-        }
-    }
-
-    private fun cylindricalProject(srcBgr: Mat): Pair<Mat, Mat> {
-        val w = srcBgr.cols()
-        val h = srcBgr.rows()
-        val cx = w / 2.0
-        val cy = h / 2.0
-        val focal = 0.85 * max(w, h).toDouble()
-
-        val mapXArr = FloatArray(w * h)
-        val mapYArr = FloatArray(w * h)
-
-        var idx = 0
-        for (y in 0 until h) {
-            val dy = y - cy
-            for (x in 0 until w) {
-                val theta = (x - cx) / focal
-                val cosT = cos(theta)
-                if (cosT > 0.15) {
-                    mapXArr[idx] = (focal * tan(theta) + cx).toFloat()
-                    mapYArr[idx] = (dy / cosT + cy).toFloat()
-                } else {
-                    mapXArr[idx] = -1f
-                    mapYArr[idx] = -1f
-                }
-                idx++
-            }
-        }
-
-        val mapX = Mat(h, w, CvType.CV_32FC1)
-        val mapY = Mat(h, w, CvType.CV_32FC1)
-        mapX.put(0, 0, mapXArr)
-        mapY.put(0, 0, mapYArr)
-
-        val dstBgr = Mat()
-        Imgproc.remap(
-            srcBgr,
-            dstBgr,
-            mapX,
-            mapY,
-            Imgproc.INTER_LINEAR,
-            Core.BORDER_CONSTANT,
-            Scalar(0.0, 0.0, 0.0)
-        )
-
-        val onesMask = Mat(h, w, CvType.CV_8UC1, Scalar(255.0))
-        val validMask = Mat()
-        Imgproc.remap(
-            onesMask,
-            validMask,
-            mapX,
-            mapY,
-            Imgproc.INTER_NEAREST,
-            Core.BORDER_CONSTANT,
-            Scalar(0.0)
-        )
-
-        onesMask.release()
-        mapX.release()
-        mapY.release()
-
-        return Pair(dstBgr, validMask)
-    }
-
-    private fun selectCentralAnchor(
-        component: List<Int>,
-        adjacency: Array<ArrayList<PairEdge>>
-    ): Int {
-        var bestNode = component.first()
-        var bestEccentricity = Int.MAX_VALUE
-        var bestInlierSum = -1
-
-        for (candidate in component) {
-            val dist = HashMap<Int, Int>()
-            val q = ArrayDeque<Int>()
-            dist[candidate] = 0
-            q.add(candidate)
-
-            while (q.isNotEmpty()) {
-                val u = q.removeFirst()
-                val d = dist[u]!!
-                for (edge in adjacency[u]) {
-                    if (!dist.containsKey(edge.fromIdx)) {
-                        dist[edge.fromIdx] = d + 1
-                        q.add(edge.fromIdx)
-                    }
-                }
-            }
-
-            val ecc = dist.values.maxOrNull() ?: Int.MAX_VALUE
-            val inlierSum = adjacency[candidate].sumOf { it.inliers }
-
-            if (ecc < bestEccentricity || (ecc == bestEccentricity && inlierSum > bestInlierSum)) {
-                bestEccentricity = ecc
-                bestInlierSum = inlierSum
-                bestNode = candidate
-            }
-        }
-        return bestNode
-    }
-
-    private fun applyHorizonLeveling(
-        frames: List<FrameData>,
-        treeOrder: List<Int>,
-        globalH: Array<DoubleArray?>
-    ) {
-        val centers = ArrayList<Point>(treeOrder.size)
-        for (idx in treeOrder) {
-            val h = globalH[idx] ?: continue
-            centers.add(
-                transformPoint(
-                    h,
-                    frames[idx].bgr.cols() / 2.0,
-                    frames[idx].bgr.rows() / 2.0
-                )
-            )
-        }
-        if (centers.size < 2) return
-
-        var sumX = 0.0
-        var sumY = 0.0
-        for (c in centers) {
-            sumX += c.x
-            sumY += c.y
-        }
-        val meanX = sumX / centers.size.toDouble()
-        val meanY = sumY / centers.size.toDouble()
-
-        var sXX = 0.0
-        var sXY = 0.0
-        var minX = Double.POSITIVE_INFINITY
-        var maxX = Double.NEGATIVE_INFINITY
-        var minY = Double.POSITIVE_INFINITY
-        var maxY = Double.NEGATIVE_INFINITY
-
-        for (c in centers) {
-            val dx = c.x - meanX
-            val dy = c.y - meanY
-            sXX += dx * dx
-            sXY += dx * dy
-            minX = min(minX, c.x)
-            maxX = max(maxX, c.x)
-            minY = min(minY, c.y)
-            maxY = max(maxY, c.y)
-        }
-
-        // Terapkan leveling hanya jika bentang horizontal lebih lebar dari vertikal
-        if ((maxX - minX) > (maxY - minY) * 1.2 && sXX > 1.0) {
-            val angle = -atan2(sXY, sXX).coerceIn(-0.45, 0.45)
-            val cosA = cos(angle)
-            val sinA = sin(angle)
-
-            val rotAroundCenter = doubleArrayOf(
-                cosA, -sinA, meanX - cosA * meanX + sinA * meanY,
-                sinA, cosA, meanY - sinA * meanX - cosA * meanY,
-                0.0, 0.0, 1.0
-            )
-
-            for (idx in treeOrder) {
-                val h = globalH[idx] ?: continue
-                globalH[idx] = multiply3x3(rotAroundCenter, h)
-            }
-        }
-    }
