@@ -2,10 +2,15 @@ package id.cebongramic.app
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -92,6 +97,11 @@ import id.cebongramic.app.stitcher.StitchOutcome
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -266,87 +276,4 @@ fun CebongRamicScreen(openCvReady: Boolean) {
                     ) {
                         Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(if (selectedUris.isEmpty()) "Pilih 2–10 Foto (HEIC / JPG) dari Galeri" else "Tambah Foto (${10 - selectedUris.size} slot tersisa)")
-                    }
-
-                    if (selectedUris.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            itemsIndexed(selectedUris) { idx, uri ->
-                                UriThumbnailItem(
-                                    uri = uri,
-                                    index = idx + 1,
-                                    enabled = !isProcessing,
-                                    onRemove = { selectedUris.removeAt(idx); outcome = null; lastSavedInfo = null; savedLogPath = null }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. Pengaturan Mesin Stitching
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), shape = RoundedCornerShape(14.dp)) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("2. Parameter Proyeksi & Koreksi Distorsi", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-
-                    Text("Mode Jahitan:", style = MaterialTheme.typography.labelMedium, color = Color(0xFF94A3B8))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StitchMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = stitchMode == mode,
-                                onClick = { stitchMode = mode },
-                                enabled = !isProcessing,
-                                label = { Text(mode.label, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-
-                    Text("Resolusi Input per Frame:", style = MaterialTheme.typography.labelMedium, color = Color(0xFF94A3B8))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ResolutionTier.entries.forEach { tier ->
-                            FilterChip(
-                                selected = resolutionTier == tier,
-                                onClick = { resolutionTier = tier },
-                                enabled = !isProcessing,
-                                label = { Text(tier.label, style = MaterialTheme.typography.labelSmall) }
-                            )
-                        }
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Koreksi Horizon (Wave Correction)", style = MaterialTheme.typography.bodyMedium)
-                            Text("Meluruskan lengkungan perspektif panorama lebar", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
-                        }
-                        Switch(checked = waveCorrection, onCheckedChange = { waveCorrection = it }, enabled = !isProcessing)
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Auto-Crop Tepian Hitam", style = MaterialTheme.typography.bodyMedium)
-                            Text("Memangkas area kosong hasil proyeksi silindris otomatis", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8))
-                        }
-                        Switch(checked = autoCrop, onCheckedChange = { autoCrop = it }, enabled = !isProcessing)
-                    }
-                }
-            }
-
-            // 3. Tombol Eksekusi Utama
-            Button(
-                onClick = {
-                    isProcessing = true; outcome = null; lastSavedInfo = null; savedLogPath = null
-                    progressText = "Menyiapkan mesin CebongRamic..."
-                    scope.launch {
-                        outcome = PanoramaEngine.stitchUris(
-                            context = context,
-                            uris = selectedUris.toList(),
-                            config = StitchConfig(stitchMode, resolutionTier, waveCorrection, autoCrop),
-                            onProgress = { progressText = it }
-                        )
-                        isProcessing = false
-                    }
-                },
-                enabled = openCvReady && selectedUris.size >= 2 && !isProcessing,
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                shape = RoundedCornerShape
+                        Text(if (selectedUris.isEmpty()) "Pilih 2–10 Foto (
