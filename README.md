@@ -1,3 +1,5 @@
+# Archived : Too much error to resolve
+
 # CebongRamic — Android Panorama Stitcher
 
 Aplikasi Android untuk menggabungkan **hingga 10 foto** menjadi **1 foto panorama resolusi tinggi bebas distorsi**.
