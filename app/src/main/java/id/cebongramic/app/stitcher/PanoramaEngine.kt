@@ -22,6 +22,7 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
+import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Rect
@@ -40,6 +41,7 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -98,9 +100,9 @@ object PanoramaEngine {
     private const val SAFE_MAX_TEXTURE_EDGE = 7680
     private const val SAFE_MAX_CANVAS_PIXELS = 24_000_000.0
 
-    private data class FrameData(
-        val bgr: Mat,
-        val validMask: Mat,
+    private data class RawFrameData(
+        var bgr: Mat,
+        var validMask: Mat,
         val keypoints: MatOfKeyPoint,
         val descriptors: Mat
     ) {
@@ -111,6 +113,13 @@ object PanoramaEngine {
             descriptors.release()
         }
     }
+
+    private data class RawMatchPair(
+        val idxI: Int,
+        val idxJ: Int,
+        val ptsJ: List<Point>,
+        val ptsI: List<Point>
+    )
 
     private data class PairEdge(
         val fromIdx: Int,
@@ -149,74 +158,56 @@ object PanoramaEngine {
         }
 
         val limitedUris = uris.take(10)
-        val frames = ArrayList<FrameData>(limitedUris.size)
+        val frames = ArrayList<RawFrameData>(limitedUris.size)
 
         try {
             val orb = ORB.create(4500)
-            val erodeKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(15.0, 15.0))
 
-            try {
-                limitedUris.forEachIndexed { index, uri ->
-                    onProgress("Memuat, proyeksi anti-distorsi & ekstraksi fitur foto ${index + 1}/${limitedUris.size}...")
-                    val bmp = decodeOrientedBitmap(
-                        context = context,
-                        uri = uri,
-                        maxLongEdge = config.resolutionTier.maxLongEdgePx
-                    ) ?: return@withContext StitchOutcome(
-                        success = false,
-                        message = "Gagal membaca berkas gambar ke-${index + 1}."
+            limitedUris.forEachIndexed { index, uri ->
+                onProgress("Memuat & mengekstrak fitur foto ${index + 1}/${limitedUris.size}...")
+                val bmp = decodeOrientedBitmap(
+                    context = context,
+                    uri = uri,
+                    maxLongEdge = config.resolutionTier.maxLongEdgePx
+                ) ?: return@withContext StitchOutcome(
+                    success = false,
+                    message = "Gagal membaca berkas gambar ke-${index + 1}."
+                )
+
+                val rgbaMat = Mat()
+                val rawBgr = Mat()
+                Utils.bitmapToMat(bmp, rgbaMat)
+                bmp.recycle()
+
+                Imgproc.cvtColor(rgbaMat, rawBgr, Imgproc.COLOR_RGBA2BGR)
+                rgbaMat.release()
+
+                val gray = Mat()
+                val eqGray = Mat()
+                Imgproc.cvtColor(rawBgr, gray, Imgproc.COLOR_BGR2GRAY)
+                Imgproc.equalizeHist(gray, eqGray)
+                gray.release()
+
+                val keypoints = MatOfKeyPoint()
+                val descriptors = Mat()
+                orb.detectAndCompute(eqGray, Mat(), keypoints, descriptors)
+                eqGray.release()
+
+                val fullMask = Mat(rawBgr.rows(), rawBgr.cols(), CvType.CV_8UC1, Scalar(255.0))
+                frames.add(
+                    RawFrameData(
+                        bgr = rawBgr,
+                        validMask = fullMask,
+                        keypoints = keypoints,
+                        descriptors = descriptors
                     )
-
-                    val rgbaMat = Mat()
-                    val rawBgr = Mat()
-                    Utils.bitmapToMat(bmp, rgbaMat)
-                    bmp.recycle()
-
-                    Imgproc.cvtColor(rgbaMat, rawBgr, Imgproc.COLOR_RGBA2BGR)
-                    rgbaMat.release()
-
-                    val (warpedBgr, validMask) = if (config.mode == StitchMode.PANORAMA) {
-                        val projected = cylindricalProject(rawBgr)
-                        rawBgr.release()
-                        projected
-                    } else {
-                        val fullMask = Mat(rawBgr.rows(), rawBgr.cols(), CvType.CV_8UC1, Scalar(255.0))
-                        Pair(rawBgr, fullMask)
-                    }
-
-                    // Kikis tepi mask 15 px sebelum deteksi ORB agar lengkungan batas silinder tidak dianggap fitur
-                    val featureMask = Mat()
-                    Imgproc.erode(validMask, featureMask, erodeKernel)
-
-                    val gray = Mat()
-                    val eqGray = Mat()
-                    Imgproc.cvtColor(warpedBgr, gray, Imgproc.COLOR_BGR2GRAY)
-                    Imgproc.equalizeHist(gray, eqGray)
-                    gray.release()
-
-                    val keypoints = MatOfKeyPoint()
-                    val descriptors = Mat()
-                    orb.detectAndCompute(eqGray, featureMask, keypoints, descriptors)
-                    eqGray.release()
-                    featureMask.release()
-
-                    frames.add(
-                        FrameData(
-                            bgr = warpedBgr,
-                            validMask = validMask,
-                            keypoints = keypoints,
-                            descriptors = descriptors
-                        )
-                    )
-                }
-            } finally {
-                erodeKernel.release()
+                )
             }
 
-            onProgress("Mencocokkan area overlap antar foto dengan RANSAC...")
+            onProgress("Mencocokkan fitur & mengkalibrasi panjang fokus lensa...")
             val n = frames.size
-            val adjacency = Array(n) { ArrayList<PairEdge>() }
             val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
+            val rawMatches = ArrayList<RawMatchPair>()
 
             for (i in 0 until n) {
                 if (frames[i].descriptors.empty()) continue
@@ -241,91 +232,204 @@ object PanoramaEngine {
                         matMatch.release()
                     }
 
-                    if (ptsSrcList.size < 12) continue
+                    if (ptsSrcList.size >= 12) {
+                        rawMatches.add(RawMatchPair(idxI = i, idxJ = j, ptsJ = ptsSrcList, ptsI = ptsDstList))
+                    }
+                }
+            }
 
-                    val srcMat = MatOfPoint2f(*ptsSrcList.toTypedArray())
-                    val dstMat = MatOfPoint2f(*ptsDstList.toTypedArray())
+            // Estimasi panjang fokus kamera dari homografi planar sebelum proyeksi silindris
+            val estimatedFocalByFrame = DoubleArray(n) { idx ->
+                0.95 * max(frames[idx].bgr.cols(), frames[idx].bgr.rows()).toDouble()
+            }
+
+            if (config.mode == StitchMode.PANORAMA) {
+                val focalSamples = ArrayList<Double>()
+                for (pair in rawMatches) {
+                    val srcMat = MatOfPoint2f(*pair.ptsJ.toTypedArray())
+                    val dstMat = MatOfPoint2f(*pair.ptsI.toTypedArray())
+                    val mask = Mat()
+                    val hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.RANSAC, 4.0, mask)
+                    if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
+                        val inliers = countInliers(mask)
+                        if (inliers >= 16) {
+                            val hArr = DoubleArray(9)
+                            hMat.get(0, 0, hArr)
+                            val w = frames[pair.idxJ].bgr.cols().toDouble()
+                            val h = frames[pair.idxJ].bgr.rows().toDouble()
+                            extractFocalCandidates(hArr, w, h, focalSamples)
+                        }
+                    }
+                    hMat.release()
+                    mask.release()
+                    srcMat.release()
+                    dstMat.release()
+                }
+
+                if (focalSamples.isNotEmpty()) {
+                    focalSamples.sort()
+                    val medianFocal = focalSamples[focalSamples.size / 2]
+                    for (idx in 0 until n) {
+                        val maxDim = max(frames[idx].bgr.cols(), frames[idx].bgr.rows()).toDouble()
+                        estimatedFocalByFrame[idx] = medianFocal.coerceIn(0.70 * maxDim, 1.40 * maxDim)
+                    }
+                }
+
+                // Proyeksikan seluruh frame ke bidang silindris menggunakan panjang fokus terkalibrasi
+                onProgress("Memproyeksikan ${frames.size} foto ke koordinat silindris...")
+                for (idx in 0 until n) {
+                    val (cylBgr, cylMask) = cylindricalProject(frames[idx].bgr, estimatedFocalByFrame[idx])
+                    frames[idx].bgr.release()
+                    frames[idx].validMask.release()
+                    frames[idx].bgr = cylBgr
+                    frames[idx].validMask = cylMask
+                }
+            }
+
+            onProgress("Menyelaraskan geometri antar foto dengan model kaku anti-kemiringan...")
+            val adjacency = Array(n) { ArrayList<PairEdge>() }
+
+            for (pair in rawMatches) {
+                val i = pair.idxI
+                val j = pair.idxJ
+
+                if (config.mode == StitchMode.PANORAMA) {
+                    val fJ = estimatedFocalByFrame[j]
+                    val fI = estimatedFocalByFrame[i]
+                    val wJ = frames[j].bgr.cols().toDouble()
+                    val hJ = frames[j].bgr.rows().toDouble()
+                    val wI = frames[i].bgr.cols().toDouble()
+                    val hI = frames[i].bgr.rows().toDouble()
+
+                    val cylSrc = Array(pair.ptsJ.size) { k ->
+                        projectPointToCylinder(pair.ptsJ[k], wJ, hJ, fJ)
+                    }
+                    val cylDst = Array(pair.ptsI.size) { k ->
+                        projectPointToCylinder(pair.ptsI[k], wI, hI, fI)
+                    }
+
+                    val srcMat = MatOfPoint2f(*cylSrc)
+                    val dstMat = MatOfPoint2f(*cylDst)
                     val inlierMask = Mat()
 
                     try {
-                        if (config.mode == StitchMode.PANORAMA) {
-                            // Model Similarity 4-DOF (Translasi + Rotasi + Skala Seragam) untuk proyeksi silindris:
-                            // Mencegah distorsi dasi kupu-kupu (bowtie) dan pembalikan perspektif
-                            val affMat = Calib3d.estimateAffinePartial2D(
-                                srcMat,
-                                dstMat,
-                                inlierMask,
-                                Calib3d.RANSAC,
-                                4.5
-                            )
+                        val affMat = Calib3d.estimateAffinePartial2D(
+                            srcMat,
+                            dstMat,
+                            inlierMask,
+                            Calib3d.RANSAC,
+                            4.0
+                        )
 
-                            if (!affMat.empty() && affMat.rows() == 2 && affMat.cols() == 3) {
-                                val aArr = DoubleArray(6)
-                                affMat.get(0, 0, aArr)
+                        if (!affMat.empty() && affMat.rows() == 2 && affMat.cols() == 3) {
+                            val aArr = DoubleArray(6)
+                            affMat.get(0, 0, aArr)
 
-                                val inlierCount = countInliers(inlierMask)
-                                val inlierRatio = inlierCount.toDouble() / ptsSrcList.size.toDouble()
-                                val scale = sqrt(aArr[0] * aArr[0] + aArr[3] * aArr[3])
-                                val rotAngle = abs(atan2(aArr[3], aArr[0]))
+                            val maskBytes = ByteArray(inlierMask.rows())
+                            if (maskBytes.isNotEmpty()) {
+                                inlierMask.get(0, 0, maskBytes)
+                            }
+                            var inlierCount = 0
+                            var sumSrcX = 0.0
+                            var sumSrcY = 0.0
+                            var sumDstX = 0.0
+                            var sumDstY = 0.0
 
-                                val isValidSimilarity =
-                                    inlierCount >= 12 &&
-                                        inlierRatio >= 0.16 &&
-                                        scale in 0.85..1.18 &&
-                                        rotAngle < 0.45
-
-                                if (isValidSimilarity) {
-                                    val hArr = doubleArrayOf(
-                                        aArr[0], aArr[1], aArr[2],
-                                        aArr[3], aArr[4], aArr[5],
-                                        0.0, 0.0, 1.0
-                                    )
-                                    val invH = invert3x3(hArr)
-                                    if (invH != null) {
-                                        adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
-                                        adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
-                                    }
+                            for (k in maskBytes.indices) {
+                                if (maskBytes[k].toInt() != 0) {
+                                    inlierCount++
+                                    sumSrcX += cylSrc[k].x
+                                    sumSrcY += cylSrc[k].y
+                                    sumDstX += cylDst[k].x
+                                    sumDstY += cylDst[k].y
                                 }
                             }
-                            affMat.release()
-                        } else {
-                            // Mode Scan Datar: Homografi Planar terbatasi agar tidak terjadi projective wrap-around
-                            val hMat = Calib3d.findHomography(
-                                srcMat,
-                                dstMat,
-                                Calib3d.RANSAC,
-                                4.0,
-                                inlierMask
-                            )
 
-                            if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
-                                val hArr = DoubleArray(9)
-                                hMat.get(0, 0, hArr)
+                            val inlierRatio = inlierCount.toDouble() / cylSrc.size.toDouble()
+                            val scale = hypot(aArr[0], aArr[3])
+                            val rawAngle = atan2(aArr[3], aArr[0])
 
-                                val inlierCount = countInliers(inlierMask)
-                                val inlierRatio = inlierCount.toDouble() / ptsSrcList.size.toDouble()
-                                val det2x2 = hArr[0] * hArr[4] - hArr[1] * hArr[3]
-                                val fw = frames[j].bgr.cols().toDouble()
-                                val fh = frames[j].bgr.rows().toDouble()
+                            // Kunci skala = 1.000 (isometri silinder) dan redam rotasi berlebih
+                            // agar tidak terjadi akumulasi kemiringan diagonal across 6–10 foto
+                            val isValidRigid =
+                                inlierCount >= 12 &&
+                                    inlierRatio >= 0.16 &&
+                                    scale in 0.86..1.16 &&
+                                    abs(rawAngle) < 0.18
 
-                                val isValidPlanar =
-                                    inlierCount >= 14 &&
-                                        inlierRatio >= 0.20 &&
-                                        det2x2 in 0.45..2.2 &&
-                                        abs(hArr[6]) < 0.0008 &&
-                                        abs(hArr[7]) < 0.0008 &&
-                                        areAllCornersPositiveW(hArr, fw, fh)
+                            if (isValidRigid) {
+                                val dampedAngle = (rawAngle * 0.40).coerceIn(-0.055, 0.055)
+                                val cosT = cos(dampedAngle)
+                                val sinT = sin(dampedAngle)
 
-                                if (isValidPlanar) {
-                                    val invH = invert3x3(hArr)
-                                    if (invH != null) {
-                                        adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
-                                        adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
-                                    }
+                                val meanSrcX = sumSrcX / inlierCount.toDouble()
+                                val meanSrcY = sumSrcY / inlierCount.toDouble()
+                                val meanDstX = sumDstX / inlierCount.toDouble()
+                                val meanDstY = sumDstY / inlierCount.toDouble()
+
+                                val tx = meanDstX - (cosT * meanSrcX - sinT * meanSrcY)
+                                val ty = meanDstY - (sinT * meanSrcX + cosT * meanSrcY)
+
+                                val hArr = doubleArrayOf(
+                                    cosT, -sinT, tx,
+                                    sinT, cosT, ty,
+                                    0.0, 0.0, 1.0
+                                )
+                                val invH = invert3x3(hArr)
+                                if (invH != null) {
+                                    adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
+                                    adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
                                 }
                             }
-                            hMat.release()
                         }
+                        affMat.release()
+                    } finally {
+                        srcMat.release()
+                        dstMat.release()
+                        inlierMask.release()
+                    }
+                } else {
+                    // Mode Scan Datar: Homografi Planar terbatasi
+                    val srcMat = MatOfPoint2f(*pair.ptsJ.toTypedArray())
+                    val dstMat = MatOfPoint2f(*pair.ptsI.toTypedArray())
+                    val inlierMask = Mat()
+
+                    try {
+                        val hMat = Calib3d.findHomography(
+                            srcMat,
+                            dstMat,
+                            Calib3d.RANSAC,
+                            4.0,
+                            inlierMask
+                        )
+
+                        if (!hMat.empty() && hMat.rows() == 3 && hMat.cols() == 3) {
+                            val hArr = DoubleArray(9)
+                            hMat.get(0, 0, hArr)
+
+                            val inlierCount = countInliers(inlierMask)
+                            val inlierRatio = inlierCount.toDouble() / pair.ptsJ.size.toDouble()
+                            val det2x2 = hArr[0] * hArr[4] - hArr[1] * hArr[3]
+                            val fw = frames[j].bgr.cols().toDouble()
+                            val fh = frames[j].bgr.rows().toDouble()
+
+                            val isValidPlanar =
+                                inlierCount >= 14 &&
+                                    inlierRatio >= 0.20 &&
+                                    det2x2 in 0.45..2.2 &&
+                                    abs(hArr[6]) < 0.0008 &&
+                                    abs(hArr[7]) < 0.0008 &&
+                                    areAllCornersPositiveW(hArr, fw, fh)
+
+                            if (isValidPlanar) {
+                                val invH = invert3x3(hArr)
+                                if (invH != null) {
+                                    adjacency[i].add(PairEdge(fromIdx = j, toIdx = i, hFromToTarget = hArr, inliers = inlierCount))
+                                    adjacency[j].add(PairEdge(fromIdx = i, toIdx = j, hFromToTarget = invH, inliers = inlierCount))
+                                }
+                            }
+                        }
+                        hMat.release()
                     } finally {
                         srcMat.release()
                         dstMat.release()
@@ -519,11 +623,9 @@ object PanoramaEngine {
 
                 onProgress("Merender hasil akhir resolusi penuh...")
 
-                // Simpan mask area valid untuk auto-crop persegi panjang terdalam
                 val validRegionMask = Mat()
                 Core.compare(accumWeight, Scalar(0.01), validRegionMask, Core.CMP_GT)
 
-                // Normalisasi per-kanal in-place agar hemat RAM native
                 Core.max(accumWeight, Scalar(1e-5), accumWeight)
                 val floatChannels = ArrayList<Mat>(3)
                 Core.split(accumBgr, floatChannels)
@@ -546,7 +648,7 @@ object PanoramaEngine {
                 byteChannels.forEach { it.release() }
 
                 val croppedBgr = if (config.autoCropBorders) {
-                    val cropped = cropLargestInscribedRect(blendedBgr, validRegionMask)
+                    val cropped = cropPanoramaBorders(blendedBgr, validRegionMask)
                     blendedBgr.release()
                     cropped
                 } else {
@@ -638,6 +740,57 @@ object PanoramaEngine {
         return count
     }
 
+    private fun extractFocalCandidates(
+        h: DoubleArray,
+        w: Double,
+        fh: Double,
+        outFocals: MutableList<Double>
+    ) {
+        val cx = w / 2.0
+        val cy = fh / 2.0
+        val t = doubleArrayOf(1.0, 0.0, cx, 0.0, 1.0, cy, 0.0, 0.0, 1.0)
+        val tInv = doubleArrayOf(1.0, 0.0, -cx, 0.0, 1.0, -cy, 0.0, 0.0, 1.0)
+        val hc = multiply3x3(tInv, multiply3x3(h, t))
+        if (abs(hc[8]) < 1e-9) return
+        for (k in 0..8) hc[k] /= hc[8]
+
+        val h0 = hc[0]
+        val h1 = hc[1]
+        val h3 = hc[3]
+        val h4 = hc[4]
+        val h6 = hc[6]
+        val h7 = hc[7]
+
+        val maxDim = max(w, fh)
+
+        val d1 = h6 * h7
+        val n1 = -(h0 * h1 + h3 * h4)
+        if (abs(d1) > 1e-9 && n1 / d1 > 0.0) {
+            val f1 = sqrt(n1 / d1)
+            if (f1 in (0.45 * maxDim)..(2.2 * maxDim)) {
+                outFocals.add(f1)
+            }
+        }
+
+        val d2 = h6 * h6 - h7 * h7
+        val n2 = -(h0 * h0 + h3 * h3 - h1 * h1 - h4 * h4)
+        if (abs(d2) > 1e-9 && n2 / d2 > 0.0) {
+            val f2 = sqrt(n2 / d2)
+            if (f2 in (0.45 * maxDim)..(2.2 * maxDim)) {
+                outFocals.add(f2)
+            }
+        }
+    }
+
+    private fun projectPointToCylinder(pt: Point, w: Double, h: Double, focal: Double): Point {
+        val cx = w / 2.0
+        val cy = h / 2.0
+        val theta = atan2(pt.x - cx, focal)
+        val cylX = focal * theta + cx
+        val cylY = (pt.y - cy) * cos(theta) + cy
+        return Point(cylX, cylY)
+    }
+
     private fun areAllCornersPositiveW(h: DoubleArray, w: Double, fh: Double): Boolean {
         val corners = arrayOf(
             doubleArrayOf(0.0, 0.0),
@@ -652,12 +805,11 @@ object PanoramaEngine {
         return true
     }
 
-    private fun cylindricalProject(srcBgr: Mat): Pair<Mat, Mat> {
+    private fun cylindricalProject(srcBgr: Mat, focal: Double): Pair<Mat, Mat> {
         val w = srcBgr.cols()
         val h = srcBgr.rows()
         val cx = w / 2.0
         val cy = h / 2.0
-        val focal = 0.82 * max(w, h).toDouble()
 
         val mapXArr = FloatArray(w * h)
         val mapYArr = FloatArray(w * h)
@@ -752,7 +904,7 @@ object PanoramaEngine {
     }
 
     private fun applyHorizonLeveling(
-        frames: List<FrameData>,
+        frames: List<RawFrameData>,
         treeOrder: List<Int>,
         globalH: Array<DoubleArray?>
     ) {
@@ -1010,10 +1162,10 @@ object PanoramaEngine {
     }
 
     /**
-     * Memangkas tepi hitam lengkung (scalloped borders) menggunakan algoritma
-     * Largest Inscribed Axis-Aligned Rectangle pada mask piksel valid.
+     * Memangkas tepi hitam panorama dengan pengaman rasio bidang agar tidak pernah
+     * memotong habis lebar foto apabila masih terdapat sedikit lengkungan ujung.
      */
-    private fun cropLargestInscribedRect(srcBgr: Mat, validMask: Mat): Mat {
+    private fun cropPanoramaBorders(srcBgr: Mat, validMask: Mat): Mat {
         val fullW = srcBgr.cols()
         val fullH = srcBgr.rows()
         if (fullW < 32 || fullH < 32) return srcBgr.clone()
@@ -1037,14 +1189,37 @@ object PanoramaEngine {
         smallMask.get(0, 0, maskBytes)
         smallMask.release()
 
+        // Hitung kotak batas area valid secara keseluruhan pada grid kecil
+        var vMinX = smallW
+        var vMaxX = -1
+        var vMinY = smallH
+        var vMaxY = -1
+        for (y in 0 until smallH) {
+            val rowOff = y * smallW
+            for (x in 0 until smallW) {
+                if (maskBytes[rowOff + x].toInt() != 0) {
+                    if (x < vMinX) vMinX = x
+                    if (x > vMaxX) vMaxX = x
+                    if (y < vMinY) vMinY = y
+                    if (y > vMaxY) vMaxY = y
+                }
+            }
+        }
+        if (vMaxX <= vMinX || vMaxY <= vMinY) {
+            return srcBgr.clone()
+        }
+        val validSpanW = vMaxX - vMinX + 1
+        val validSpanH = vMaxY - vMinY + 1
+
+        // 1. Cari persegi panjang terdalam 100% bebas piksel hitam
         val heights = IntArray(smallW)
         val stack = IntArray(smallW + 1)
 
         var bestArea = 0
-        var bestLeft = 0
-        var bestTop = 0
-        var bestRight = smallW - 1
-        var bestBottom = smallH - 1
+        var bestLeft = vMinX
+        var bestTop = vMinY
+        var bestRight = vMaxX
+        var bestBottom = vMaxY
 
         for (y in 0 until smallH) {
             val rowOffset = y * smallW
@@ -1072,11 +1247,62 @@ object PanoramaEngine {
             }
         }
 
-        if (bestArea <= 0) {
-            return srcBgr.clone()
+        val inscribedW = bestRight - bestLeft + 1
+        val inscribedH = bestBottom - bestTop + 1
+
+        // 2. Pengaman: jika inscribed rect membuang > 22% lebar atau > 28% tinggi akibat
+        // lengkungan ujung panorama, gunakan pemangkasan berbasis cakupan baris/kolom (88%)
+        if (bestArea <= 0 || inscribedW < validSpanW * 0.78 || inscribedH < validSpanH * 0.72) {
+            var trimTop = vMinY
+            var trimBottom = vMaxY
+            var trimLeft = vMinX
+            var trimRight = vMaxX
+
+            while (trimTop < trimBottom) {
+                var validCount = 0
+                val rowOff = trimTop * smallW
+                for (x in trimLeft..trimRight) {
+                    if (maskBytes[rowOff + x].toInt() != 0) validCount++
+                }
+                if (validCount.toDouble() / (trimRight - trimLeft + 1).toDouble() >= 0.88) break
+                trimTop++
+            }
+
+            while (trimBottom > trimTop) {
+                var validCount = 0
+                val rowOff = trimBottom * smallW
+                for (x in trimLeft..trimRight) {
+                    if (maskBytes[rowOff + x].toInt() != 0) validCount++
+                }
+                if (validCount.toDouble() / (trimRight - trimLeft + 1).toDouble() >= 0.88) break
+                trimBottom--
+            }
+
+            while (trimLeft < trimRight) {
+                var validCount = 0
+                for (y in trimTop..trimBottom) {
+                    if (maskBytes[y * smallW + trimLeft].toInt() != 0) validCount++
+                }
+                if (validCount.toDouble() / (trimBottom - trimTop + 1).toDouble() >= 0.88) break
+                trimLeft++
+            }
+
+            while (trimRight > trimLeft) {
+                var validCount = 0
+                for (y in trimTop..trimBottom) {
+                    if (maskBytes[y * smallW + trimRight].toInt() != 0) validCount++
+                }
+                if (validCount.toDouble() / (trimBottom - trimTop + 1).toDouble() >= 0.88) break
+                trimRight--
+            }
+
+            bestLeft = trimLeft
+            bestRight = trimRight
+            bestTop = trimTop
+            bestBottom = trimBottom
         }
 
-        val inset = 3
+        val inset = 2
         val cropX = ((bestLeft / scale).roundToInt() + inset).coerceIn(0, fullW - 1)
         val cropY = ((bestTop / scale).roundToInt() + inset).coerceIn(0, fullH - 1)
         val cropRight = (((bestRight + 1) / scale).roundToInt() - inset).coerceIn(cropX + 1, fullW)
